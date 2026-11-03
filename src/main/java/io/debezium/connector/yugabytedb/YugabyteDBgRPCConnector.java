@@ -49,6 +49,8 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
     private Map<String, String> props;
     private Set<String> tableIds;
     private List<HashPartition> hashRanges;
+    /** When "not a part of the stream ID" was first seen. Cleared when {@code fetchTableList} no longer reports it. */
+    private Long streamMembershipErrorSinceMs;
     private YugabyteDBConnectorConfig yugabyteDBConnectorConfig;
     private boolean usePublication;
 
@@ -60,6 +62,28 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
     /** Marks the connector FAILED on the inherited context field and returns {@code error} to throw. */
     private <E extends Exception> E raiseError(E error) {
         context.raiseError(error);
+        return error;
+    }
+
+    /**
+     * Retry a table missing from the stream until {@code max.connector.retries} ×
+     * {@code connector.retry.delay.ms} has passed, then mark the connector FAILED.
+     * {@code validate()} passes {@code raiseOnPermanentError=false} and only throws.
+     */
+    private DebeziumException retryThenFail(DebeziumException error, boolean raiseOnPermanentError) {
+        if (!raiseOnPermanentError) {
+            return error;
+        }
+        long now = System.currentTimeMillis();
+        if (streamMembershipErrorSinceMs == null) {
+            streamMembershipErrorSinceMs = now;
+            return error;
+        }
+        long budgetMs = yugabyteDBConnectorConfig.maxConnectorRetries()
+                * yugabyteDBConnectorConfig.connectorRetryDelayMs();
+        if (now - streamMembershipErrorSinceMs >= budgetMs) {
+            return raiseError(error);
+        }
         return error;
     }
 
@@ -405,10 +429,21 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
             }
 
             // Pass the already-fetched stream info to avoid per-table getDBStreamInfo RPCs.
-            // Errors from here are deliberately not raised: fetchTableList wraps every failure of the
-            // master RPC, including transient ones, in the same DebeziumException.
-            this.tableIds = YBClientUtils.fetchTableList(ybClient, this.yugabyteDBConnectorConfig,
-                    getStreamInfoResp);
+            try {
+                this.tableIds = YBClientUtils.fetchTableList(ybClient, this.yugabyteDBConnectorConfig,
+                        getStreamInfoResp);
+            } catch (DebeziumException e) {
+                // Membership and getTablesList failures both have a cause. Match the message;
+                // do not use getCause()==null.
+                // raiseError only after this error has lasted max.connector.retries × connector.retry.delay.ms.
+                if (e.getMessage() != null && e.getMessage().contains("not a part of the stream ID")) {
+                    throw retryThenFail(e, raiseOnPermanentError);
+                }
+                throw e;
+            }
+
+            // Membership error is gone. A later failure in this call must not keep the old start time.
+            streamMembershipErrorSinceMs = null;
 
             if (tableIds == null || tableIds.isEmpty()) {
                 // Permanent: validate() rejects this config for a new connector, so the tables were removed
