@@ -381,7 +381,7 @@ public class YugabyteDBConfigTest extends YugabyteDBContainerTestBase {
         startEngine(configBuilderWithWrongPassword, (success, message, error) -> {
             assertFalse(success);
 
-            assertTrue(error.getMessage().contains("The tables provided in table.include.list do not exist"));
+            assertTrue(error.getMessage().contains("None of the tables in table.include.list exist or are part of stream"));
         });
 
         assertConnectorNotRunning();
