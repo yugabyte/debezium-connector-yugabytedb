@@ -337,6 +337,8 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
             }
         }
 
+        // Must stay false: Connect calls validate() on a connector that was never initialized,
+        // so context is null and raiseError() would throw an NPE.
         validateTServerConnection(configValues, config, /* raiseOnPermanentError= */ false);
     }
 
@@ -404,15 +406,15 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
 
             // Pass the already-fetched stream info to avoid per-table getDBStreamInfo RPCs.
             // Errors from here are deliberately not raised: fetchTableList wraps every failure of the
-            // master RPC (including transient ones) in a DebeziumException, and "table is not part of the
-            // stream" can resolve as the stream's table list changes (ignore.exceptions skips it).
+            // master RPC, including transient ones, in the same DebeziumException.
             this.tableIds = YBClientUtils.fetchTableList(ybClient, this.yugabyteDBConnectorConfig,
                     getStreamInfoResp);
 
             if (tableIds == null || tableIds.isEmpty()) {
-                // Permanent: the include list matches nothing.
+                // Permanent: validate() rejects this config for a new connector, so the tables were removed
+                // from the stream or dropped, and a table removed from a stream never rejoins it.
                 final DebeziumException permanentError = new DebeziumException(
-                        "The tables provided in table.include.list do not exist");
+                        "None of the tables in table.include.list exist or are part of stream " + streamId);
                 throw raiseOnPermanentError ? raiseError(permanentError) : permanentError;
             }
 
@@ -445,9 +447,8 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
                 }
             } catch (Exception e) {
                 // A DebeziumException from the helpers above is already the error to surface; do not wrap it.
-                // Note: "table not part of the stream" errors (from fetchTableList above, and the "no longer
-                // part of stream" error from the tablet lookup) are deliberately left to the normal retry
-                // handling, since the stream's table list can change.
+                // The tablet lookup's "no longer part of stream" error (a table left the stream after the
+                // stream-info fetch) is left to retry: the next attempt sees the change in the checks above.
                 if (e instanceof DebeziumException) {
                     throw (DebeziumException) e;
                 }
