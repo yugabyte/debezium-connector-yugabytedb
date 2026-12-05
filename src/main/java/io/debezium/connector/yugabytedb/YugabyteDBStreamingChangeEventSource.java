@@ -905,6 +905,51 @@ public class YugabyteDBStreamingChangeEventSource implements
         return explicitCheckpoint;
     }
 
+    // Commits the safe position so an idle tablet's offset moves; readers of the offsets can't tell idle from stuck otherwise.
+    protected Map<String, ?> heartbeatOffset(YBPartition part, YugabyteDBOffsetContext offsetContext) {
+        Map<String, ?> lastRecord = offsetContext.getOffset(part);
+        if (!taskContext.shouldEnableExplicitCheckpointing()) {
+            return lastRecord;
+        }
+
+        CdcSdkCheckpoint explicitCheckpoint = tabletToExplicitCheckpoint.get(part.getId());
+        SourceInfo sourceInfo = offsetContext.getSourceInfo(part);
+        if (sourceInfo == null) {
+            return lastRecord;
+        }
+
+        OpId safePosition = heartbeatSafePosition(sourceInfo.lsn(), sourceInfo.lastRecordCheckpoint(), explicitCheckpoint);
+        return safePosition == null ? lastRecord : offsetContext.getOffset(part, safePosition);
+    }
+
+    /**
+     * Whether a committed offset is behind the tablet's explicit checkpoint, so it mustn't replace it: a smaller index,
+     * or the same index with an older safe time. A heartbeat commit can arrive after an empty poll moved the
+     * checkpoint's time on, and putting it back would let the next heartbeat commit the older time again.
+     */
+    static boolean isBehindExplicitCheckpoint(OpId committed, CdcSdkCheckpoint current) {
+        if (current == null) {
+            return false;
+        }
+        return committed.getIndex() < current.getIndex()
+                || (committed.getIndex() == current.getIndex() && committed.getTime() < current.getTime());
+    }
+
+    /**
+     * The explicit checkpoint, when a heartbeat may commit it: no record from the tablet is in flight (its last record is
+     * at or behind the checkpoint) and the tablet's position isn't ahead of it. Null otherwise: commit the last record's.
+     */
+    static OpId heartbeatSafePosition(OpId lsn, OpId lastRecordCheckpoint, CdcSdkCheckpoint explicitCheckpoint) {
+        if (explicitCheckpoint == null) {
+            return null;
+        }
+        boolean nothingInFlight = lastRecordCheckpoint == null || lastRecordCheckpoint.isLesserThanOrEqualTo(explicitCheckpoint);
+        if (!nothingInFlight || (lsn != null && !lsn.isLesserThanOrEqualTo(explicitCheckpoint))) {
+            return null;
+        }
+        return OpId.from(explicitCheckpoint);
+    }
+
     protected void maybeEmitTabletHeartbeat(YBPartition part, YugabyteDBOffsetContext offsetContext) {
         if (!dispatcher.heartbeatsEnabled()) {
             return;
@@ -915,7 +960,7 @@ public class YugabyteDBStreamingChangeEventSource implements
             return;
         }
         try {
-            dispatcher.dispatchHeartbeatEvent(part, offsetContext.getOffset(part));
+            dispatcher.dispatchHeartbeatEvent(part, heartbeatOffset(part, offsetContext));
             tabletToLastHeartbeatMs.put(part.getId(), currentTimeMs);
         }
         catch (InterruptedException e) {
@@ -1062,10 +1107,9 @@ public class YugabyteDBStreamingChangeEventSource implements
                     // We should check if the received OpId is less than the checkpoint already present
                     // in the map. If this is so, then we don't update the checkpoint. Updating to a lesser value
                     // than one already present would throw the error: CDCSDK: Trying to fetch already GCed intents
-                    if (this.tabletToExplicitCheckpoint.get(entry.getKey()) != null &&
-                            tempOpId.getIndex() < this.tabletToExplicitCheckpoint.get(entry.getKey()).getIndex()) {
-                        LOGGER.debug("The received OpId {} is less than the older checkpoint {} for tablet {}",
-                                    tempOpId.getIndex(), this.tabletToExplicitCheckpoint.get(entry.getKey()).getIndex(), entry.getKey());
+                    if (isBehindExplicitCheckpoint(tempOpId, this.tabletToExplicitCheckpoint.get(entry.getKey()))) {
+                        LOGGER.debug("The received OpId {} is behind the checkpoint {} for tablet {}",
+                                    tempOpId, this.tabletToExplicitCheckpoint.get(entry.getKey()), entry.getKey());
                         continue;
                     }
                     this.tabletToExplicitCheckpoint.put(entry.getKey(), tempOpId.toCdcSdkCheckpoint());
