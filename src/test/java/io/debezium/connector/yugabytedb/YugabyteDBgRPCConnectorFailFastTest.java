@@ -126,24 +126,66 @@ public class YugabyteDBgRPCConnectorFailFastTest {
     @Test
     public void membershipErrorShouldOnlyBeReportedOnceTheRetryBudgetHasPassed() throws Exception {
         RecordingContext recorder = new RecordingContext();
-        // Budget: 1 retry x 300 ms.
-        YugabyteDBgRPCConnector connector = connectorWithBudget(recorder, 1, 300L);
+        // Budget: 1 retry x 1000 ms. Sightings come every 300-500 ms, as Connect's retries would.
+        YugabyteDBgRPCConnector connector = connectorWithBudget(recorder, 1, 1000L);
         DebeziumException notInStream = new DebeziumException("The table t is not a part of the stream ID s");
 
-        // The first sighting only starts the clock, even if the budget is tiny.
         assertSame(notInStream, invokeRetryThenFail(connector, notInStream, true));
         assertEquals(0, recorder.raised.size(), "First sighting must not fail the connector.");
 
         // Still within the budget: keep retrying.
+        Thread.sleep(300L);
+        assertSame(notInStream, invokeRetryThenFail(connector, notInStream, true));
+        Thread.sleep(300L);
         assertSame(notInStream, invokeRetryThenFail(connector, notInStream, true));
         assertEquals(0, recorder.raised.size(), "Within the budget the connector must keep retrying.");
 
-        Thread.sleep(400L);
-
         // Past the budget: now it is permanent.
+        Thread.sleep(500L);
         assertSame(notInStream, invokeRetryThenFail(connector, notInStream, true));
         assertEquals(1, recorder.raised.size(), "After the budget the connector must be marked failed.");
         assertSame(notInStream, recorder.raised.get(0));
+    }
+
+    @Test
+    public void membershipErrorAfterAQuietGapShouldStartTheClockAgain() throws Exception {
+        RecordingContext recorder = new RecordingContext();
+        YugabyteDBgRPCConnector connector = connectorWithBudget(recorder, 1, 1000L);
+        DebeziumException tableA = new DebeziumException("The table a is not a part of the stream ID s");
+        DebeziumException tableB = new DebeziumException("The table b is not a part of the stream ID s");
+
+        // Table A's join gap starts the clock. A then joins, but no call succeeds to clear it.
+        assertSame(tableA, invokeRetryThenFail(connector, tableA, true));
+        Thread.sleep(1200L);
+
+        // Table B's join gap, more than the budget later, is a new error: it must not fail at once.
+        assertSame(tableB, invokeRetryThenFail(connector, tableB, true));
+        assertEquals(0, recorder.raised.size(), "An error after a quiet gap must start the clock again.");
+        Thread.sleep(400L);
+        assertSame(tableB, invokeRetryThenFail(connector, tableB, true));
+        assertEquals(0, recorder.raised.size(), "The new error is still within its own budget.");
+
+        // B keeps failing for the whole budget: now it is permanent.
+        Thread.sleep(400L);
+        invokeRetryThenFail(connector, tableB, true);
+        Thread.sleep(400L);
+        assertSame(tableB, invokeRetryThenFail(connector, tableB, true));
+        assertEquals(1, recorder.raised.size(), "After its own budget the connector must be marked failed.");
+        assertSame(tableB, recorder.raised.get(0));
+    }
+
+    @Test
+    public void membershipErrorWithZeroBudgetShouldFailOnTheSecondSighting() throws Exception {
+        RecordingContext recorder = new RecordingContext();
+        // max.connector.retries=0: no wait beyond the first sighting.
+        YugabyteDBgRPCConnector connector = connectorWithBudget(recorder, 0, 60000L);
+        DebeziumException notInStream = new DebeziumException("The table t is not a part of the stream ID s");
+
+        assertSame(notInStream, invokeRetryThenFail(connector, notInStream, true));
+        assertEquals(0, recorder.raised.size(), "First sighting must not fail the connector.");
+        Thread.sleep(50L);
+        assertSame(notInStream, invokeRetryThenFail(connector, notInStream, true));
+        assertEquals(1, recorder.raised.size(), "With no retries the second sighting must fail the connector.");
     }
 
     @Test

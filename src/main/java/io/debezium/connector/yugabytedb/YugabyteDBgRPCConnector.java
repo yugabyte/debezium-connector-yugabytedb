@@ -49,8 +49,12 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
     private Map<String, String> props;
     private Set<String> tableIds;
     private List<HashPartition> hashRanges;
-    /** When "not a part of the stream ID" was first seen. Cleared when {@code fetchTableList} no longer reports it. */
+    /**
+     * When "not a part of the stream ID" was first seen. Cleared when {@code fetchTableList} no longer reports it.
+     * Per connector instance: a restart builds a new instance, so the budget starts again from that restart.
+     */
     private Long streamMembershipErrorSinceMs;
+    private long streamMembershipErrorLastSeenMs;
     private YugabyteDBConnectorConfig yugabyteDBConnectorConfig;
     private boolean usePublication;
 
@@ -66,21 +70,24 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
     }
 
     /**
-     * Retry a table missing from the stream until {@code max.connector.retries} ×
-     * {@code connector.retry.delay.ms} has passed, then mark the connector FAILED.
-     * {@code validate()} passes {@code raiseOnPermanentError=false} and only throws.
+     * Mark the connector FAILED once a table has been missing from the stream for {@code max.connector.retries}
+     * × {@code connector.retry.delay.ms}. A gap longer than that starts the clock again. Per connector instance.
+     * {@code validate()} only throws.
      */
     private DebeziumException retryThenFail(DebeziumException error, boolean raiseOnPermanentError) {
         if (!raiseOnPermanentError) {
             return error;
         }
         long now = System.currentTimeMillis();
-        if (streamMembershipErrorSinceMs == null) {
+        long budgetMs = yugabyteDBConnectorConfig.maxConnectorRetries()
+                * yugabyteDBConnectorConfig.connectorRetryDelayMs();
+        boolean firstSighting = streamMembershipErrorSinceMs == null
+                || (budgetMs > 0 && now - streamMembershipErrorLastSeenMs > budgetMs);
+        streamMembershipErrorLastSeenMs = now;
+        if (firstSighting) {
             streamMembershipErrorSinceMs = now;
             return error;
         }
-        long budgetMs = yugabyteDBConnectorConfig.maxConnectorRetries()
-                * yugabyteDBConnectorConfig.connectorRetryDelayMs();
         if (now - streamMembershipErrorSinceMs >= budgetMs) {
             return raiseError(error);
         }
