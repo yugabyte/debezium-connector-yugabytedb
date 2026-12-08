@@ -49,12 +49,8 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
     private Map<String, String> props;
     private Set<String> tableIds;
     private List<HashPartition> hashRanges;
-    /**
-     * When "not a part of the stream ID" was first seen. Cleared when {@code fetchTableList} no longer reports it.
-     * Per connector instance: a restart builds a new instance, so the budget starts again from that restart.
-     */
-    private Long streamMembershipErrorSinceMs;
-    private long streamMembershipErrorLastSeenMs;
+    /** Per connector instance: a restart builds a new instance, so the budget starts again from that restart. */
+    private final StreamMembershipBudget membershipBudget = new StreamMembershipBudget();
     private YugabyteDBConnectorConfig yugabyteDBConnectorConfig;
     private boolean usePublication;
 
@@ -66,31 +62,6 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
     /** Marks the connector FAILED on the inherited context field and returns {@code error} to throw. */
     private <E extends Exception> E raiseError(E error) {
         context.raiseError(error);
-        return error;
-    }
-
-    /**
-     * Mark the connector FAILED once a table has been missing from the stream for {@code max.connector.retries}
-     * × {@code connector.retry.delay.ms}. A gap longer than that starts the clock again. Per connector instance.
-     * {@code validate()} only throws.
-     */
-    private DebeziumException retryThenFail(DebeziumException error, boolean raiseOnPermanentError) {
-        if (!raiseOnPermanentError) {
-            return error;
-        }
-        long now = System.currentTimeMillis();
-        long budgetMs = yugabyteDBConnectorConfig.maxConnectorRetries()
-                * yugabyteDBConnectorConfig.connectorRetryDelayMs();
-        boolean firstSighting = streamMembershipErrorSinceMs == null
-                || (budgetMs > 0 && now - streamMembershipErrorLastSeenMs > budgetMs);
-        streamMembershipErrorLastSeenMs = now;
-        if (firstSighting) {
-            streamMembershipErrorSinceMs = now;
-            return error;
-        }
-        if (now - streamMembershipErrorSinceMs >= budgetMs) {
-            return raiseError(error);
-        }
         return error;
     }
 
@@ -107,6 +78,8 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
     @Override
     public void start(Map<String, String> props) {
         this.props = props;
+        // Pause and resume reuse this instance: the paused time must not count towards the budget.
+        membershipBudget.clear();
         LOGGER.debug("Props {}", props);
         Configuration config = Configuration.from(this.props);
 
@@ -439,18 +412,16 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
             try {
                 this.tableIds = YBClientUtils.fetchTableList(ybClient, this.yugabyteDBConnectorConfig,
                         getStreamInfoResp);
-            } catch (DebeziumException e) {
-                // Membership and getTablesList failures both have a cause. Match the message;
-                // do not use getCause()==null.
-                // raiseError only after this error has lasted max.connector.retries × connector.retry.delay.ms.
-                if (e.getMessage() != null && e.getMessage().contains("not a part of the stream ID")) {
-                    throw retryThenFail(e, raiseOnPermanentError);
+            } catch (TableNotInStreamException e) {
+                // Other fetchTableList errors are not raised: they include transient master failures.
+                long budgetMs = yugabyteDBConnectorConfig.maxConnectorRetries()
+                        * yugabyteDBConnectorConfig.connectorRetryDelayMs();
+                if (raiseOnPermanentError && membershipBudget.tablesMissing(e.tableIds(), budgetMs)) {
+                    throw raiseError(e);
                 }
                 throw e;
             }
-
-            // Membership error is gone. A later failure in this call must not keep the old start time.
-            streamMembershipErrorSinceMs = null;
+            membershipBudget.clear();
 
             if (tableIds == null || tableIds.isEmpty()) {
                 // Permanent: validate() rejects this config for a new connector, so the tables were removed
