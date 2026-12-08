@@ -18,7 +18,8 @@ public class TableNotInStreamException extends DebeziumException {
 
     public TableNotInStreamException(String streamId, Map<String, String> tableNamesById) {
         super(String.format("Each table in %s is in the include list but is not a part of the stream ID %s. "
-                + "Add it to the stream or remove it from the include list.", tableNamesById.values(), streamId));
+                + "Remove it from table.include.list, or create a new stream that includes it.",
+                tableNamesById.values(), streamId));
         this.tableIds = Set.copyOf(tableNamesById.keySet());
     }
 

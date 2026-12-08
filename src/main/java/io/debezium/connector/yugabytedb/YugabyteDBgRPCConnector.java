@@ -414,8 +414,7 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
                         getStreamInfoResp);
             } catch (TableNotInStreamException e) {
                 // Other fetchTableList errors are not raised: they include transient master failures.
-                long budgetMs = yugabyteDBConnectorConfig.maxConnectorRetries()
-                        * yugabyteDBConnectorConfig.connectorRetryDelayMs();
+                long budgetMs = yugabyteDBConnectorConfig.streamMembershipTimeoutMs();
                 if (raiseOnPermanentError && membershipBudget.tablesMissing(e.tableIds(), budgetMs)) {
                     throw raiseError(e);
                 }
