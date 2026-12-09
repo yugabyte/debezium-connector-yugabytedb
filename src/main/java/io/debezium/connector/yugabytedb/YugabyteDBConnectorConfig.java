@@ -1621,7 +1621,8 @@ public class YugabyteDBConnectorConfig extends RelationalDatabaseConnectorConfig
                     MBEAN_REGISTRATION_RETRY_DELAY_MS,
                     CDC_POLL_INTERVAL_MS,
                     CDC_POLL_INTERVAL_ACTIVE_MS,
-                    CDC_POLL_INTERVAL_IDLE_MS)
+                    CDC_POLL_INTERVAL_IDLE_MS,
+                    STREAM_MEMBERSHIP_TIMEOUT_MS)
             .events(
                     INCLUDE_UNKNOWN_DATATYPES)
             .connector(

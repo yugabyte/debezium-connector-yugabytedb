@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 
 import io.debezium.DebeziumException;
 import io.debezium.config.Configuration;
+import io.debezium.connector.yugabytedb.YBClientUtils.TableNotInStreamException;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
 
 /**

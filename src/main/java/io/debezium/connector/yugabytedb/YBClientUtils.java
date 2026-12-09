@@ -48,6 +48,16 @@ public class YBClientUtils {
    */
   private static final ConcurrentHashMap<String, Boolean> isYSQLCache = new ConcurrentHashMap<>();
 
+  /** A table in the include list is not a part of the stream. */
+  public static class TableNotInStreamException extends DebeziumException {
+    private static final long serialVersionUID = 1L;
+
+    TableNotInStreamException(String tableName, String streamId) {
+      super(String.format("The table %s is in the include list but is not a part of the stream ID %s. "
+              + "Remove it from table.include.list, or create a new stream that includes it.", tableName, streamId));
+    }
+  }
+
   public static boolean isTableIncludedInStreamId(GetDBStreamInfoResponse resp, String tableId) {
     for (MasterReplicationOuterClass.GetCDCDBStreamInfoResponsePB.TableInfo tableInfo : resp.getTableInfoList()) {
         if (Objects.equals(tableId, tableInfo.getTableId().toStringUtf8())) {
