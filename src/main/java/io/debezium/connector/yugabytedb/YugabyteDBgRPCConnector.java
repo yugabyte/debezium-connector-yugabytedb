@@ -49,8 +49,11 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
     private Map<String, String> props;
     private Set<String> tableIds;
     private List<HashPartition> hashRanges;
-    /** Per connector instance: a restart builds a new instance, so the budget starts again from that restart. */
-    private final StreamMembershipBudget membershipBudget = new StreamMembershipBudget();
+    /**
+     * When a table was first seen missing from the stream; null once a check finds every table in it.
+     * Per connector instance: a restart builds a new instance, so the timer starts again from that restart.
+     */
+    private Long notInStreamSinceMs;
     private YugabyteDBConnectorConfig yugabyteDBConnectorConfig;
     private boolean usePublication;
 
@@ -62,6 +65,25 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
     /** Marks the connector FAILED on the inherited context field and returns {@code error} to throw. */
     private <E extends Exception> E raiseError(E error) {
         context.raiseError(error);
+        return error;
+    }
+
+    /**
+     * Starts the timer the first time a table is missing from the stream, and marks the connector FAILED once
+     * tables have been missing for {@code stream.membership.timeout.ms}. {@code validate()} only throws.
+     */
+    private DebeziumException retryThenFail(TableNotInStreamException error, boolean raiseOnPermanentError) {
+        if (!raiseOnPermanentError) {
+            return error;
+        }
+        long nowMs = System.nanoTime() / 1_000_000L;
+        if (notInStreamSinceMs == null) {
+            notInStreamSinceMs = nowMs;
+            return error;
+        }
+        if (nowMs - notInStreamSinceMs >= yugabyteDBConnectorConfig.streamMembershipTimeoutMs()) {
+            return raiseError(error);
+        }
         return error;
     }
 
@@ -78,8 +100,8 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
     @Override
     public void start(Map<String, String> props) {
         this.props = props;
-        // Pause and resume reuse this instance: the paused time must not count towards the budget.
-        membershipBudget.clear();
+        // Pause and resume reuse this instance: the paused time must not count towards the timeout.
+        notInStreamSinceMs = null;
         LOGGER.debug("Props {}", props);
         Configuration config = Configuration.from(this.props);
 
@@ -414,13 +436,9 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
                         getStreamInfoResp);
             } catch (TableNotInStreamException e) {
                 // Other fetchTableList errors are not raised: they include transient master failures.
-                long budgetMs = yugabyteDBConnectorConfig.streamMembershipTimeoutMs();
-                if (raiseOnPermanentError && membershipBudget.tablesMissing(e.tableIds(), budgetMs)) {
-                    throw raiseError(e);
-                }
-                throw e;
+                throw retryThenFail(e, raiseOnPermanentError);
             }
-            membershipBudget.clear();
+            notInStreamSinceMs = null;
 
             if (tableIds == null || tableIds.isEmpty()) {
                 // Permanent: validate() rejects this config for a new connector, so the tables were removed

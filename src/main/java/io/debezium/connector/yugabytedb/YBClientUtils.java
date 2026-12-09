@@ -4,9 +4,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -111,7 +109,7 @@ public class YBClientUtils {
    * @param connectorConfig connector configuration for the connector
    * @param streamInfoResponse pre-fetched DB stream info response used for stream-membership checks
    * @return a Set of the tableIDs
-   * @throws TableNotInStreamException if included tables are not in the stream and {@code ignore.exceptions} is false
+   * @throws TableNotInStreamException if an included table is not in the stream and {@code ignore.exceptions} is false
    */
   public static Set<String> fetchTableList(YBClient ybClient,
                                            YugabyteDBConnectorConfig connectorConfig,
@@ -120,8 +118,6 @@ public class YBClientUtils {
     String dbName = connectorConfig.getJdbcConfig().getDatabase();
     
     Set<String> tableIds = new HashSet<>();
-    // Table UUID to table name, for every included table that is not a part of the stream.
-    Map<String, String> notInStream = new LinkedHashMap<>();
       try {
           ListTablesResponse tablesResp = ybClient.getTablesList();
 
@@ -181,8 +177,7 @@ public class YBClientUtils {
                           LOGGER.warn(String.format(warningMessageFormat, tableId, connectorConfig.streamId()));
                           continue;
                       }
-                      notInStream.put(tableInfo.getId().toStringUtf8(), tableId.toString());
-                      continue;
+                      throw new TableNotInStreamException(tableId.toString(), connectorConfig.streamId());
                   }
 
                   LOGGER.info(String.format("Adding table %s for streaming (%s)", 
@@ -195,14 +190,15 @@ public class YBClientUtils {
               }
           }
       }
+      catch (TableNotInStreamException e) {
+          // Not wrapped: the connector tells this error apart from the others by its type.
+          throw e;
+      }
       catch (Exception e) {
           // We are ultimately throwing this exception since this will be thrown while initializing 
           // the connector and at this point if this exception is thrown, we should not proceed 
           // forward with the connector.
           throw new DebeziumException(e);
-      }
-      if (!notInStream.isEmpty()) {
-          throw new TableNotInStreamException(connectorConfig.streamId(), notInStream);
       }
       return tableIds;
   }
