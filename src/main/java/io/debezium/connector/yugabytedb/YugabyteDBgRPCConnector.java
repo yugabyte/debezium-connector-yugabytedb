@@ -28,6 +28,7 @@ import com.google.common.net.HostAndPort;
 import io.debezium.DebeziumException;
 import io.debezium.config.Configuration;
 import io.debezium.connector.common.RelationalBaseSourceConnector;
+import io.debezium.connector.yugabytedb.YBClientUtils.TableNotInStreamException;
 import io.debezium.connector.yugabytedb.connection.YugabyteDBConnection;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
 
@@ -49,6 +50,11 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
     private Map<String, String> props;
     private Set<String> tableIds;
     private List<HashPartition> hashRanges;
+    /**
+     * When a table was first seen missing from the stream; null once a check finds every table in it.
+     * Per connector instance: a restart builds a new instance, so the timer starts again from that restart.
+     */
+    private Long notInStreamSinceMs;
     private YugabyteDBConnectorConfig yugabyteDBConnectorConfig;
     private boolean usePublication;
 
@@ -60,6 +66,25 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
     /** Marks the connector FAILED on the inherited context field and returns {@code error} to throw. */
     private <E extends Exception> E raiseError(E error) {
         context.raiseError(error);
+        return error;
+    }
+
+    /**
+     * Starts the timer the first time a table is missing from the stream, and marks the connector FAILED once
+     * tables have been missing for {@code stream.membership.timeout.ms}. {@code validate()} only throws.
+     */
+    private DebeziumException retryThenFail(TableNotInStreamException error, boolean raiseOnPermanentError) {
+        if (!raiseOnPermanentError) {
+            return error;
+        }
+        long nowMs = System.nanoTime() / 1_000_000L;
+        if (notInStreamSinceMs == null) {
+            notInStreamSinceMs = nowMs;
+            return error;
+        }
+        if (nowMs - notInStreamSinceMs >= yugabyteDBConnectorConfig.streamMembershipTimeoutMs()) {
+            return raiseError(error);
+        }
         return error;
     }
 
@@ -76,6 +101,8 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
     @Override
     public void start(Map<String, String> props) {
         this.props = props;
+        // Pause and resume reuse this instance: the paused time must not count towards the timeout.
+        notInStreamSinceMs = null;
         LOGGER.debug("Props {}", props);
         Configuration config = Configuration.from(this.props);
 
@@ -405,10 +432,14 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
             }
 
             // Pass the already-fetched stream info to avoid per-table getDBStreamInfo RPCs.
-            // Errors from here are deliberately not raised: fetchTableList wraps every failure of the
-            // master RPC, including transient ones, in the same DebeziumException.
-            this.tableIds = YBClientUtils.fetchTableList(ybClient, this.yugabyteDBConnectorConfig,
-                    getStreamInfoResp);
+            try {
+                this.tableIds = YBClientUtils.fetchTableList(ybClient, this.yugabyteDBConnectorConfig,
+                        getStreamInfoResp);
+            } catch (TableNotInStreamException e) {
+                // Other fetchTableList errors are not raised: they include transient master failures.
+                throw retryThenFail(e, raiseOnPermanentError);
+            }
+            notInStreamSinceMs = null;
 
             if (tableIds == null || tableIds.isEmpty()) {
                 // Permanent: validate() rejects this config for a new connector, so the tables were removed

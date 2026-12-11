@@ -42,6 +42,7 @@ import org.testcontainers.containers.Container.ExecResult;
 
 import io.debezium.DebeziumException;
 import io.debezium.config.Configuration;
+import io.debezium.connector.yugabytedb.YBClientUtils.TableNotInStreamException;
 import io.debezium.junit.logging.LogInterceptor;
 import io.debezium.connector.yugabytedb.common.YugabyteDBContainerTestBase;
 
@@ -56,6 +57,10 @@ import io.debezium.connector.yugabytedb.common.YugabyteDBContainerTestBase;
  *       {@link #taskConfigsShouldRaiseErrorWhenStreamHasNoTables}: permanent errors from
  *       {@code taskConfigs()} mark the connector FAILED;
  *       {@link #validateShouldNotRaiseErrorForPermanentConfigErrors}: config validation does not.</li>
+ *   <li>{@link #taskConfigsShouldRaiseErrorOnceTableIsOutOfStreamPastTimeout} and
+ *       {@link #taskConfigsShouldRestartMembershipTimerOnceEveryTableIsInStream}: an included table
+ *       missing from the stream marks the connector FAILED only after
+ *       {@code stream.membership.timeout.ms}, counted from the last check that found every table.</li>
  *   <li>{@link #streamExpiredForTabletAfterStopShouldFailFast} and
  *       {@link #streamExpiredForTabletDuringConsistentStreamingShouldFailFast}:
  *       an expired tablet stops the connector.</li>
@@ -70,6 +75,8 @@ import io.debezium.connector.yugabytedb.common.YugabyteDBContainerTestBase;
 public class YugabyteDBCdcFailFastTest extends YugabyteDBContainerTestBase {
 
     private static final String SIMULATE_GET_CHANGES_ERROR_FLAG = "TEST_cdc_simulate_error_for_get_changes";
+    private static final String SKIP_DYNAMIC_TABLE_ADDITION_FLAG = "TEST_cdcsdk_skip_processing_dynamic_table_addition";
+    private static final long MEMBERSHIP_TIMEOUT_MS = 3_000L;
 
     private static final long FAIL_FAST_RETRY_DELAY_MS = 500L;
     private static final long INJECT_RETRY_DELAY_MS = 2_500L;
@@ -195,20 +202,7 @@ public class YugabyteDBCdcFailFastTest extends YugabyteDBContainerTestBase {
         connector.start(connectorProps("public." + table, streamId));
         try {
             try (YBClient ybClient = TestHelper.getYbClient(TestHelper.getMasterAddress())) {
-                String tableId = TestHelper.getYbTable(ybClient, table).getTableId();
-
-                ExecResult removal = ybContainer.execInContainer(
-                        "/home/yugabyte/bin/yb-admin", "--master_addresses", containerIpAddress + ":7100",
-                        "remove_user_table_from_change_data_stream", streamId, tableId);
-                assertEquals(0, removal.getExitCode(),
-                        "yb-admin failed: " + removal.getStdout() + removal.getStderr());
-
-                // The removal is asynchronous: wait until the master stops listing the table.
-                Awaitility.await()
-                        .atMost(Duration.ofSeconds(60))
-                        .pollInterval(Duration.ofMillis(500))
-                        .until(() -> !YBClientUtils.isTableIncludedInStreamId(
-                                ybClient.getDBStreamInfo(streamId), tableId));
+                removeTableFromStream(ybClient, streamId, TestHelper.getYbTable(ybClient, table).getTableId());
                 assertTrue(ybClient.getDBStreamInfo(streamId).getTableInfoList().isEmpty(),
                         "The stream should have no tables left after the removal.");
             }
@@ -221,6 +215,99 @@ public class YugabyteDBCdcFailFastTest extends YugabyteDBContainerTestBase {
             assertTrue(thrown.getMessage().contains("not associated with any table"), thrown.getMessage());
         }
         finally {
+            connector.stop();
+        }
+    }
+
+    /**
+     * An included table removed from the stream never rejoins it. {@code taskConfigs()} keeps throwing,
+     * so Connect retries, and marks the connector FAILED once the table has been missing for
+     * {@code stream.membership.timeout.ms}.
+     */
+    @Test
+    public void taskConfigsShouldRaiseErrorOnceTableIsOutOfStreamPastTimeout() throws Exception {
+        TestHelper.dropAllSchemas();
+        String tableInStream = "t_tc_stays_in_stream";
+        String tableRemovedFromStream = "t_tc_removed_from_stream";
+        TestHelper.execute("CREATE TABLE " + tableInStream + " (id INT PRIMARY KEY, name TEXT);");
+        TestHelper.execute("CREATE TABLE " + tableRemovedFromStream + " (id INT PRIMARY KEY, name TEXT);");
+        String streamId = TestHelper.getNewDbStreamId("yugabyte", tableInStream);
+
+        YugabyteDBgRPCConnectorFailFastTest.RecordingContext recorder =
+                new YugabyteDBgRPCConnectorFailFastTest.RecordingContext();
+        YugabyteDBgRPCConnector connector = YugabyteDBgRPCConnectorFailFastTest.connectorWith(recorder);
+        connector.start(connectorProps("public." + tableInStream + ",public." + tableRemovedFromStream,
+                streamId, MEMBERSHIP_TIMEOUT_MS));
+        try {
+            try (YBClient ybClient = TestHelper.getYbClient(TestHelper.getMasterAddress())) {
+                removeTableFromStream(ybClient, streamId,
+                        TestHelper.getYbTable(ybClient, tableRemovedFromStream).getTableId());
+            }
+
+            for (int call = 1; call <= 2; call++) {
+                TableNotInStreamException thrown =
+                        assertThrows(TableNotInStreamException.class, () -> connector.taskConfigs(1));
+                assertTrue(thrown.getMessage().contains("public." + tableRemovedFromStream
+                        + " is in the include list but is not a part of the stream ID " + streamId), thrown.getMessage());
+                assertTrue(recorder.raised.isEmpty(),
+                        "Call " + call + " is within the timeout: the connector must not be marked FAILED.");
+            }
+
+            Thread.sleep(MEMBERSHIP_TIMEOUT_MS + 500L);
+
+            TableNotInStreamException thrown =
+                    assertThrows(TableNotInStreamException.class, () -> connector.taskConfigs(1));
+            assertEquals(1, recorder.raised.size(),
+                    "Past the timeout the connector must be marked FAILED exactly once.");
+            assertSame(thrown, recorder.raised.get(0));
+        }
+        finally {
+            connector.stop();
+        }
+    }
+
+    /**
+     * There is one timer for all tables, so a check that finds every table in the stream must clear it.
+     * Otherwise a new table, still joining long after an earlier one joined, would mark a healthy connector
+     * FAILED on its first error. A master flag holds new tables out of the stream, so the test decides
+     * when they join.
+     */
+    @Test
+    public void taskConfigsShouldRestartMembershipTimerOnceEveryTableIsInStream() throws Exception {
+        TestHelper.dropAllSchemas();
+        String prefix = "t_tc_membership_reset_";
+        TestHelper.execute("CREATE TABLE " + prefix + "1 (id INT PRIMARY KEY, name TEXT);");
+        String streamId = TestHelper.getNewDbStreamId("yugabyte", prefix + "1");
+
+        YugabyteDBgRPCConnectorFailFastTest.RecordingContext recorder =
+                new YugabyteDBgRPCConnectorFailFastTest.RecordingContext();
+        YugabyteDBgRPCConnector connector = YugabyteDBgRPCConnectorFailFastTest.connectorWith(recorder);
+        connector.start(connectorProps("public." + prefix + ".*", streamId, MEMBERSHIP_TIMEOUT_MS));
+        try (YBClient ybClient = TestHelper.getYbClient(TestHelper.getMasterAddress())) {
+            // A new table held out of the stream: its first error only starts the timer.
+            setMasterFlag(SKIP_DYNAMIC_TABLE_ADDITION_FLAG, "true");
+            TestHelper.execute("CREATE TABLE " + prefix + "2 (id INT PRIMARY KEY, name TEXT);");
+            assertThrows(TableNotInStreamException.class, () -> connector.taskConfigs(1));
+            assertTrue(recorder.raised.isEmpty(), "The first error must not mark the connector FAILED.");
+
+            // Once it joins, a check passes and clears the timer.
+            setMasterFlag(SKIP_DYNAMIC_TABLE_ADDITION_FLAG, "false");
+            awaitTableInStream(ybClient, streamId, TestHelper.getYbTable(ybClient, prefix + "2").getTableId());
+            connector.taskConfigs(1);
+            assertTrue(recorder.raised.isEmpty(), "A passing check must not mark the connector FAILED.");
+
+            Thread.sleep(MEMBERSHIP_TIMEOUT_MS + 500L);
+
+            // Another new table held out of the stream: its first error must only start the timer again.
+            setMasterFlag(SKIP_DYNAMIC_TABLE_ADDITION_FLAG, "true");
+            TestHelper.execute("CREATE TABLE " + prefix + "3 (id INT PRIMARY KEY, name TEXT);");
+            assertThrows(TableNotInStreamException.class, () -> connector.taskConfigs(1));
+            assertTrue(recorder.raised.isEmpty(),
+                    "The passing check must have cleared the timer: a new table's first error must not mark "
+                            + "the connector FAILED, but raised: " + recorder.raised);
+        }
+        finally {
+            setMasterFlag(SKIP_DYNAMIC_TABLE_ADDITION_FLAG, "false");
             connector.stop();
         }
     }
@@ -252,11 +339,45 @@ public class YugabyteDBCdcFailFastTest extends YugabyteDBContainerTestBase {
     }
 
     private Map<String, String> connectorProps(String tableInclude, String streamId) throws Exception {
+        return connectorProps(tableInclude, streamId, YugabyteDBConnectorConfig.DEFAULT_STREAM_MEMBERSHIP_TIMEOUT_MS);
+    }
+
+    private Map<String, String> connectorProps(String tableInclude, String streamId, long membershipTimeoutMs)
+            throws Exception {
         // No table monitor thread: nothing here should outlive the test.
         return failFastConfig(tableInclude, streamId)
                 .with(YugabyteDBConnectorConfig.AUTO_ADD_NEW_TABLES, false)
+                .with(YugabyteDBConnectorConfig.STREAM_MEMBERSHIP_TIMEOUT_MS, membershipTimeoutMs)
                 .build()
                 .asMap();
+    }
+
+    /** Removes the table from the stream with yb-admin, and waits until the master stops listing it. */
+    private static void removeTableFromStream(YBClient ybClient, String streamId, String tableId) throws Exception {
+        ExecResult removal = ybContainer.execInContainer(
+                "/home/yugabyte/bin/yb-admin", "--master_addresses", containerIpAddress + ":7100",
+                "remove_user_table_from_change_data_stream", streamId, tableId);
+        assertEquals(0, removal.getExitCode(), "yb-admin failed: " + removal.getStdout() + removal.getStderr());
+
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(60))
+                .pollInterval(Duration.ofMillis(500))
+                .until(() -> !YBClientUtils.isTableIncludedInStreamId(ybClient.getDBStreamInfo(streamId), tableId));
+    }
+
+    private static void awaitTableInStream(YBClient ybClient, String streamId, String tableId) {
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(60))
+                .pollInterval(Duration.ofMillis(500))
+                .until(() -> YBClientUtils.isTableIncludedInStreamId(ybClient.getDBStreamInfo(streamId), tableId));
+    }
+
+    private static void setMasterFlag(String name, String value) throws Exception {
+        ExecResult result = ybContainer.execInContainer(
+                "/home/yugabyte/bin/yb-ts-cli", "--server_address", containerIpAddress + ":7100",
+                "set_flag", "--force", name, value);
+        assertEquals(0, result.getExitCode(),
+                "yb-ts-cli set_flag " + name + " failed: " + result.getStdout() + result.getStderr());
     }
 
     @Test
@@ -649,6 +770,7 @@ public class YugabyteDBCdcFailFastTest extends YugabyteDBContainerTestBase {
 
     /** Defaults for every tserver flag this class changes. */
     private static void resetServerFlags() throws Exception {
+        setMasterFlag(SKIP_DYNAMIC_TABLE_ADDITION_FLAG, "false");
         setTserverFlag(SIMULATE_GET_CHANGES_ERROR_FLAG, "-1");
         setTserverFlag("cdc_intent_retention_ms", "28800000");
         setTserverFlag("cdcsdk_enable_cleanup_of_expired_table_entries", "true");

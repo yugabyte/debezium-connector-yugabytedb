@@ -610,6 +610,7 @@ public class YugabyteDBConnectorConfig extends RelationalDatabaseConnectorConfig
     protected static final long DEFAULT_CDC_POLL_INTERVAL_IDLE_MS = 500;
     protected static final int DEFAULT_MAX_CONNECTOR_RETRIES = 5;
     protected static final long DEFAULT_CONNECTOR_RETRY_DELAY_MS = 60000;
+    protected static final long DEFAULT_STREAM_MEMBERSHIP_TIMEOUT_MS = 5 * 60 * 1000L;
     protected static final boolean DEFAULT_LIMIT_ONE_POLL_PER_ITERATION = false;
     protected static final boolean DEFAULT_LOG_GET_CHANGES = false;
     protected static final long DEFAULT_NEW_TABLE_POLL_INTERVAL_MS = 5 * 60 * 1000L;
@@ -747,6 +748,16 @@ public class YugabyteDBConnectorConfig extends RelationalDatabaseConnectorConfig
             .withImportance(Importance.LOW)
             .withDefault(DEFAULT_CONNECTOR_RETRY_DELAY_MS)
             .withDescription("The amount of time after which the connector will attempt to retry to get the changes from the server.");
+
+    public static final Field STREAM_MEMBERSHIP_TIMEOUT_MS = Field.create("stream.membership.timeout.ms")
+            .withDisplayName("How long an included table may stay out of the stream")
+            .withType(Type.LONG)
+            .withImportance(Importance.LOW)
+            .withDefault(DEFAULT_STREAM_MEMBERSHIP_TIMEOUT_MS)
+            .withValidation(Field::isNonNegativeLong)
+            .withDescription("With ignore.exceptions=false, how long an included table may stay out of the stream before "
+                    + "the connector is marked FAILED. A new table joins the stream a little after it is created, so a "
+                    + "value of a few seconds can fail a table that is still joining.");
 
     public static final Field MBEAN_REGISTRATION_RETRIES = Field.create("mbean.registration.retries")
             .withDisplayName("Number of attempts for registering the metrics MBean")
@@ -1414,6 +1425,10 @@ public class YugabyteDBConnectorConfig extends RelationalDatabaseConnectorConfig
         return getConfig().getLong(CONNECTOR_RETRY_DELAY_MS);
     }
 
+    public long streamMembershipTimeoutMs() {
+        return getConfig().getLong(STREAM_MEMBERSHIP_TIMEOUT_MS);
+    }
+
     public boolean logGetChanges() {
         return getConfig().getBoolean(LOG_GET_CHANGES);
     }
@@ -1606,7 +1621,8 @@ public class YugabyteDBConnectorConfig extends RelationalDatabaseConnectorConfig
                     MBEAN_REGISTRATION_RETRY_DELAY_MS,
                     CDC_POLL_INTERVAL_MS,
                     CDC_POLL_INTERVAL_ACTIVE_MS,
-                    CDC_POLL_INTERVAL_IDLE_MS)
+                    CDC_POLL_INTERVAL_IDLE_MS,
+                    STREAM_MEMBERSHIP_TIMEOUT_MS)
             .events(
                     INCLUDE_UNKNOWN_DATATYPES)
             .connector(

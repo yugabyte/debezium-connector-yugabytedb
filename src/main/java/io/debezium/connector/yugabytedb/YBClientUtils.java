@@ -48,6 +48,16 @@ public class YBClientUtils {
    */
   private static final ConcurrentHashMap<String, Boolean> isYSQLCache = new ConcurrentHashMap<>();
 
+  /** A table in the include list is not a part of the stream. */
+  public static class TableNotInStreamException extends DebeziumException {
+    private static final long serialVersionUID = 1L;
+
+    TableNotInStreamException(String tableName, String streamId) {
+      super(String.format("The table %s is in the include list but is not a part of the stream ID %s. "
+              + "Remove it from table.include.list, or create a new stream that includes it.", tableName, streamId));
+    }
+  }
+
   public static boolean isTableIncludedInStreamId(GetDBStreamInfoResponse resp, String tableId) {
     for (MasterReplicationOuterClass.GetCDCDBStreamInfoResponsePB.TableInfo tableInfo : resp.getTableInfoList()) {
         if (Objects.equals(tableId, tableInfo.getTableId().toStringUtf8())) {
@@ -109,6 +119,7 @@ public class YBClientUtils {
    * @param connectorConfig connector configuration for the connector
    * @param streamInfoResponse pre-fetched DB stream info response used for stream-membership checks
    * @return a Set of the tableIDs
+   * @throws TableNotInStreamException if an included table is not in the stream and {@code ignore.exceptions} is false
    */
   public static Set<String> fetchTableList(YBClient ybClient,
                                            YugabyteDBConnectorConfig connectorConfig,
@@ -173,11 +184,10 @@ public class YBClientUtils {
                       String warningMessageFormat = "The table %s is not a part of the "
                                                             + "stream ID %s. Ignoring the table.";
                       if (connectorConfig.ignoreExceptions()) {
-                          LOGGER.warn(warningMessageFormat, tableId, connectorConfig.streamId());
+                          LOGGER.warn(String.format(warningMessageFormat, tableId, connectorConfig.streamId()));
                           continue;
                       }
-                      throw new DebeziumException(String.format(warningMessageFormat, tableId, 
-                                                                connectorConfig.streamId()));
+                      throw new TableNotInStreamException(tableId.toString(), connectorConfig.streamId());
                   }
 
                   LOGGER.info(String.format("Adding table %s for streaming (%s)", 
@@ -189,6 +199,10 @@ public class YBClientUtils {
                               tableId);
               }
           }
+      }
+      catch (TableNotInStreamException e) {
+          // Not wrapped: the connector tells this error apart from the others by its type.
+          throw e;
       }
       catch (Exception e) {
           // We are ultimately throwing this exception since this will be thrown while initializing 
