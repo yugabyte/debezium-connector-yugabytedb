@@ -58,9 +58,10 @@ import io.debezium.connector.yugabytedb.common.YugabyteDBContainerTestBase;
  *       {@code taskConfigs()} mark the connector FAILED;
  *       {@link #validateShouldNotRaiseErrorForPermanentConfigErrors}: config validation does not.</li>
  *   <li>{@link #taskConfigsShouldRaiseErrorOnceTableIsOutOfStreamPastTimeout} and
- *       {@link #taskConfigsShouldRestartMembershipTimerOnceEveryTableIsInStream}: an included table
+ *       {@link #taskConfigsShouldClearMembershipTimerOnceEveryTableIsInStream}: an included table
  *       missing from the stream marks the connector FAILED only after
- *       {@code stream.membership.timeout.ms}, counted from the last check that found every table.</li>
+ *       {@code stream.membership.timeout.ms}, counted from the first error after the last check that
+ *       found every table.</li>
  *   <li>{@link #streamExpiredForTabletAfterStopShouldFailFast} and
  *       {@link #streamExpiredForTabletDuringConsistentStreamingShouldFailFast}:
  *       an expired tablet stops the connector.</li>
@@ -273,7 +274,7 @@ public class YugabyteDBCdcFailFastTest extends YugabyteDBContainerTestBase {
      * when they join.
      */
     @Test
-    public void taskConfigsShouldRestartMembershipTimerOnceEveryTableIsInStream() throws Exception {
+    public void taskConfigsShouldClearMembershipTimerOnceEveryTableIsInStream() throws Exception {
         TestHelper.dropAllSchemas();
         String prefix = "t_tc_membership_reset_";
         TestHelper.execute("CREATE TABLE " + prefix + "1 (id INT PRIMARY KEY, name TEXT);");

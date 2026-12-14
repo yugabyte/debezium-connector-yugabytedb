@@ -112,14 +112,14 @@ public class YugabyteDBgRPCConnectorFailFastTest {
         return connector;
     }
 
-    private static DebeziumException invokeRetryThenFail(YugabyteDBgRPCConnector connector,
-                                                         TableNotInStreamException error,
-                                                         boolean raiseOnPermanentError)
+    private static DebeziumException invokeRaiseErrorAfterTimeout(YugabyteDBgRPCConnector connector,
+                                                                  TableNotInStreamException error,
+                                                                  boolean raiseOnPermanentError)
             throws Exception {
-        Method retryThenFail = YugabyteDBgRPCConnector.class.getDeclaredMethod(
-                "retryThenFail", TableNotInStreamException.class, boolean.class);
-        retryThenFail.setAccessible(true);
-        return (DebeziumException) retryThenFail.invoke(connector, error, raiseOnPermanentError);
+        Method raiseErrorAfterTimeout = YugabyteDBgRPCConnector.class.getDeclaredMethod(
+                "raiseErrorAfterTimeout", TableNotInStreamException.class, boolean.class);
+        raiseErrorAfterTimeout.setAccessible(true);
+        return (DebeziumException) raiseErrorAfterTimeout.invoke(connector, error, raiseOnPermanentError);
     }
 
     @Test
@@ -129,17 +129,17 @@ public class YugabyteDBgRPCConnectorFailFastTest {
         TableNotInStreamException notInStream = new TableNotInStreamException("t", "s");
 
         // The first sighting only starts the timer.
-        assertSame(notInStream, invokeRetryThenFail(connector, notInStream, true));
+        assertSame(notInStream, invokeRaiseErrorAfterTimeout(connector, notInStream, true));
         assertEquals(0, recorder.raised.size(), "First sighting must not fail the connector.");
 
         // Still within the timeout: keep retrying.
-        assertSame(notInStream, invokeRetryThenFail(connector, notInStream, true));
+        assertSame(notInStream, invokeRaiseErrorAfterTimeout(connector, notInStream, true));
         assertEquals(0, recorder.raised.size(), "Within the timeout the connector must keep retrying.");
 
         Thread.sleep(400L);
 
         // Past the timeout: now it is permanent.
-        assertSame(notInStream, invokeRetryThenFail(connector, notInStream, true));
+        assertSame(notInStream, invokeRaiseErrorAfterTimeout(connector, notInStream, true));
         assertEquals(1, recorder.raised.size(), "After the timeout the connector must be marked failed.");
         assertSame(notInStream, recorder.raised.get(0));
     }
@@ -152,7 +152,7 @@ public class YugabyteDBgRPCConnectorFailFastTest {
         TableNotInStreamException notInStream = new TableNotInStreamException("t", "s");
 
         for (int i = 0; i < 3; i++) {
-            assertSame(notInStream, invokeRetryThenFail(connector, notInStream, false));
+            assertSame(notInStream, invokeRaiseErrorAfterTimeout(connector, notInStream, false));
         }
 
         assertEquals(0, recorder.raised.size(), "validate() must only throw, never mark the connector failed.");

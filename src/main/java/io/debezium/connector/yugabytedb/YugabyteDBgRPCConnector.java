@@ -52,7 +52,8 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
     private List<HashPartition> hashRanges;
     /**
      * When a table was first seen missing from the stream; null once a check finds every table in it.
-     * Per connector instance: a restart builds a new instance, so the timer starts again from that restart.
+     * Per connector instance: a restart builds a new instance, so after a restart the timer starts at the
+     * first error, not at the restart.
      */
     private Long notInStreamSinceMs;
     private YugabyteDBConnectorConfig yugabyteDBConnectorConfig;
@@ -73,7 +74,8 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
      * Starts the timer the first time a table is missing from the stream, and marks the connector FAILED once
      * tables have been missing for {@code stream.membership.timeout.ms}. {@code validate()} only throws.
      */
-    private DebeziumException retryThenFail(TableNotInStreamException error, boolean raiseOnPermanentError) {
+    private DebeziumException raiseErrorAfterTimeout(TableNotInStreamException error,
+                                                     boolean raiseOnPermanentError) {
         if (!raiseOnPermanentError) {
             return error;
         }
@@ -101,7 +103,8 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
     @Override
     public void start(Map<String, String> props) {
         this.props = props;
-        // Pause and resume reuse this instance: the paused time must not count towards the timeout.
+        // Pause/resume and stop/resume reuse this instance: the time it was paused or stopped must not count
+        // towards the timeout.
         notInStreamSinceMs = null;
         LOGGER.debug("Props {}", props);
         Configuration config = Configuration.from(this.props);
@@ -437,7 +440,7 @@ public class YugabyteDBgRPCConnector extends RelationalBaseSourceConnector {
                         getStreamInfoResp);
             } catch (TableNotInStreamException e) {
                 // Other fetchTableList errors are not raised: they include transient master failures.
-                throw retryThenFail(e, raiseOnPermanentError);
+                throw raiseErrorAfterTimeout(e, raiseOnPermanentError);
             }
             notInStreamSinceMs = null;
 

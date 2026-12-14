@@ -95,6 +95,7 @@ public class YBClientUtils {
    * @param ybClient the {@link YBClient} instance
    * @param connectorConfig connector configuration for the connector
    * @return a Set of the tableIDs
+   * @throws TableNotInStreamException if an included table is not in the stream and {@code ignore.exceptions} is false
    */
   public static Set<String> fetchTableList(YBClient ybClient,
                                            YugabyteDBConnectorConfig connectorConfig) {
@@ -102,6 +103,10 @@ public class YBClientUtils {
       GetDBStreamInfoResponse streamInfoResponse =
               ybClient.getDBStreamInfo(connectorConfig.streamId());
       return fetchTableList(ybClient, connectorConfig, streamInfoResponse);
+    }
+    catch (TableNotInStreamException e) {
+      // Not wrapped, as in the overload this delegates to: callers tell this error apart by its type.
+      throw e;
     }
     catch (Exception e) {
       // We are ultimately throwing this exception since this will be thrown while initializing
