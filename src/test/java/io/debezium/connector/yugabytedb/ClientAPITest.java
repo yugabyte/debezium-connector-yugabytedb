@@ -1,6 +1,6 @@
 package io.debezium.connector.yugabytedb;
 
-import io.debezium.DebeziumException;
+import io.debezium.connector.yugabytedb.YBClientUtils.TableNotInStreamException;
 import io.debezium.connector.yugabytedb.common.YugabyteDBContainerTestBase;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -127,8 +127,11 @@ public class ClientAPITest extends YugabyteDBContainerTestBase {
 				streamInfo.getNamespaceId());
 
 			// An included table that is not part of the stream is an error by default...
-			assertThrows(DebeziumException.class,
+			TableNotInStreamException notInStream = assertThrows(TableNotInStreamException.class,
 				() -> YBClientUtils.fetchTableList(ybClient, config, streamInfoWithoutTest1));
+			assertTrue(notInStream.getMessage().contains(
+				"public.test_1 is in the include list but is not a part of the stream ID " + dbStreamId),
+				notInStream.getMessage());
 
 			// ...and is skipped with a warning when ignore.exceptions is set.
 			final YugabyteDBConnectorConfig lenientConfig = new YugabyteDBConnectorConfig(
