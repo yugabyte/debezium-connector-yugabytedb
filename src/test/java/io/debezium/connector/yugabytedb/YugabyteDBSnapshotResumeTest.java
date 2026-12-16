@@ -285,6 +285,60 @@ public class YugabyteDBSnapshotResumeTest extends YugabyteDBContainerTestBase {
     assertFalse(YugabyteDBSnapshotChangeEventSource.isAtOrBehind(new OpId(1, 6, none, -1, 7L), null));
   }
 
+  @Test
+  public void verifyColocatedSnapshotBehindStreamingCheckpointIsTakenAgain() {
+    byte[] none = new byte[0];
+    byte[] key = {71, 18, 16, 72};
+    OpId tabletCheckpoint = new OpId(2, 16, none, -1, 100L);
+
+    // In progress (an empty key too, as a stream creates it): taken again if the tablet's row is past
+    // it in op id and in time.
+    assertTrue(YugabyteDBSnapshotChangeEventSource.isSnapshotBehindStreamingCheckpoint(key, 2, 10, 99L, tabletCheckpoint));
+    assertTrue(YugabyteDBSnapshotChangeEventSource.isSnapshotBehindStreamingCheckpoint(none, 1, 30, 50L, tabletCheckpoint));
+    // Resumed otherwise: the rows a stream creates (same time, the tablet's op id further on), one read on
+    // an idle tablet whose row's safe time moved on, and one read at or after the row.
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isSnapshotBehindStreamingCheckpoint(none, 2, 15, 100L, tabletCheckpoint));
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isSnapshotBehindStreamingCheckpoint(key, 2, 16, 90L, tabletCheckpoint));
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isSnapshotBehindStreamingCheckpoint(key, 3, 1, 90L, tabletCheckpoint));
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isSnapshotBehindStreamingCheckpoint(key, 2, 16, 100L, tabletCheckpoint));
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isSnapshotBehindStreamingCheckpoint(key, 2, 20, 101L, tabletCheckpoint));
+    // No snapshot in progress: nothing to take again.
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isSnapshotBehindStreamingCheckpoint(null, -1, -1, 0, tabletCheckpoint));
+    // A tablet without a streaming position: nothing to compare with.
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isSnapshotBehindStreamingCheckpoint(key, 2, 10, 50L, null));
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isSnapshotBehindStreamingCheckpoint(key, 2, 10, 50L, new OpId(-1, -1, none, -1, 0)));
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isSnapshotBehindStreamingCheckpoint(key, 2, 10, 50L, new OpId(0, 0, none, -1, 100L)));
+    // A row without a safe time compares by op id.
+    assertTrue(YugabyteDBSnapshotChangeEventSource.isSnapshotBehindStreamingCheckpoint(key, 2, 10, 50L, new OpId(2, 16, none, -1, 0)));
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isSnapshotBehindStreamingCheckpoint(key, 2, 16, 0, new OpId(2, 16, none, -1, 1)));
+    // Hybrid times compare unsigned.
+    assertTrue(YugabyteDBSnapshotChangeEventSource.isSnapshotBehindStreamingCheckpoint(key, 2, 10, 100L, new OpId(2, 16, none, -1, Long.MIN_VALUE)));
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isSnapshotBehindStreamingCheckpoint(key, 2, 10, Long.MIN_VALUE, tabletCheckpoint));
+  }
+
+  @Test
+  public void verifyStreamingCheckpointPastFreshSnapshot() {
+    byte[] none = new byte[0];
+
+    // At or before the snapshot's op id and read time: streaming covers what the snapshot did not read.
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isStreamingCheckpointPastSnapshot(new OpId(2, 16, none, -1, 100L), 2, 16, 100L));
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isStreamingCheckpointPastSnapshot(new OpId(2, 10, none, -1, 90L), 2, 16, 100L));
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isStreamingCheckpointPastSnapshot(new OpId(1, 30, none, -1, 90L), 2, 16, 100L));
+    // Ahead in one alone, as on an idle tablet (the row's safe time moved on, or a new term began): no
+    // change lies in between.
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isStreamingCheckpointPastSnapshot(new OpId(2, 16, none, -1, 120L), 2, 16, 100L));
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isStreamingCheckpointPastSnapshot(new OpId(1, 9, none, -1, 120L), 2, 10, 100L));
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isStreamingCheckpointPastSnapshot(new OpId(2, 17, none, -1, 100L), 2, 16, 100L));
+    // Past both: streaming would skip changes committed after the snapshot was read.
+    assertTrue(YugabyteDBSnapshotChangeEventSource.isStreamingCheckpointPastSnapshot(new OpId(2, 17, none, -1, 101L), 2, 16, 100L));
+    assertTrue(YugabyteDBSnapshotChangeEventSource.isStreamingCheckpointPastSnapshot(new OpId(3, 1, none, -1, 101L), 2, 16, 100L));
+    // A row without a safe time compares by op id.
+    assertFalse(YugabyteDBSnapshotChangeEventSource.isStreamingCheckpointPastSnapshot(new OpId(2, 10, none, -1, 0), 2, 16, 100L));
+    assertTrue(YugabyteDBSnapshotChangeEventSource.isStreamingCheckpointPastSnapshot(new OpId(2, 17, none, -1, 0), 2, 16, 100L));
+    // Hybrid times compare unsigned.
+    assertTrue(YugabyteDBSnapshotChangeEventSource.isStreamingCheckpointPastSnapshot(new OpId(2, 17, none, -1, Long.MIN_VALUE), 2, 16, 100L));
+  }
+
   private static byte[] keyOrEmpty(byte[] key) {
     return key == null ? new byte[0] : key;
   }
