@@ -281,6 +281,28 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
      * @throws Exception when the SetCheckpoint RPC fails on the service
      */
     protected void makeStreamActive(String tableId, String tabletId, boolean bootstrap) throws Exception {
+      long term = bootstrap ? -1 : 0;
+      long index = bootstrap ? -1 : 0;
+      LOGGER.info("Setting checkpoint on tablet {} with {}.{}, will be taking snapshot now", tabletId, term, index);
+      setCheckpointWithRetry(tableId, tabletId, term, index, bootstrap, null);
+    }
+
+    /**
+     * On a consistent snapshot stream the server stops retaining a tablet, and removes its tables from the
+     * stream, once nothing has polled it within cdcsdk_tablet_not_of_interest_timeout_secs (4 h) of the
+     * stream's creation. A tablet this task streams but does not snapshot is first polled when the snapshot
+     * phase ends, so its checkpoint is set again, unchanged, which updates its active time.
+     */
+    private void keepStreamActive(String tableId, String tabletId, OpId checkpoint) throws Exception {
+      LOGGER.info("Setting checkpoint {}.{} (safe time {}) on tablet {} again, unchanged, it is not polled until"
+                  + " the snapshot phase ends", checkpoint.getTerm(), checkpoint.getIndex(),
+                  Long.toUnsignedString(checkpoint.getTime()), tabletId);
+      setCheckpointWithRetry(tableId, tabletId, checkpoint.getTerm(), checkpoint.getIndex(), false,
+                             checkpoint.getTime());
+    }
+
+    private void setCheckpointWithRetry(String tableId, String tabletId, long term, long index, boolean bootstrap,
+                                        Long safeTime) throws Exception {
       short retryCount = 0;
 
       // The SetCDCCheckPoint RPC, relies on a cache to obtain a list of all the tservers.
@@ -291,17 +313,14 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
 
       while (retryCount <= totalRetries) {
         try {
-          long term = 0;
-          long index = 0;
-          if (bootstrap) {
-            term = -1;
-            index = -1;
+          if (safeTime == null) {
+            YBClientUtils.setCheckpoint(this.syncClient, this.connectorConfig.streamId(), tableId, tabletId, term,
+              index, true /*initialCheckpoint */, bootstrap);
+          } else {
+            // Without a safe time the server sets the row's safe time to now.
+            YBClientUtils.setCheckpoint(this.syncClient, this.connectorConfig.streamId(), tableId, tabletId, term,
+              index, true /*initialCheckpoint */, bootstrap, safeTime);
           }
-          
-          LOGGER.info("Setting checkpoint on tablet {} with {}.{},"
-            + " will be taking snapshot now", tabletId, term, index);
-          YBClientUtils.setCheckpoint(this.syncClient, this.connectorConfig.streamId(), tableId, tabletId, term, index,
-            true /*initialCheckpoint */, bootstrap);
 
           // Reaching this point would mean that the process went through without failure
           return;
@@ -580,6 +599,14 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
       Set<String> snapshotCompletedTablets = new HashSet<>();
       Set<String> snapshotCompletedPreviously = new HashSet<>();
 
+      Set<String> tabletsWithSnapshotTables = new HashSet<>();
+      for (Pair<String, String> entry : tableToTabletIds) {
+        if (filteredTableIdToUuid.containsValue(entry.getKey())) {
+          tabletsWithSnapshotTables.add(entry.getValue());
+        }
+      }
+      Set<String> tabletsKeptActive = new HashSet<>();
+
       for (Pair<String, String> entry : tableToTabletIds) {
         // We can use tableIdToTable.get(entry.getKey()).isColocated() to get actual status.
         String tableId = entry.getKey();
@@ -629,6 +656,20 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
                         : resp.getTerm() > 0 && resp.getIndex() > 0) {
             LOGGER.info("Not bootstrapping table {} tablet {}, the tablet's cdc_state row is already set",
                         tableId, tabletId);
+            // Only a row nothing has polled since the stream was created is at risk, and on a consistent
+            // snapshot stream such a row still has the snapshot key the stream gave it. A colocated tablet's
+            // streaming row does not show its key here, so it is refreshed unless the snapshot list has one of
+            // its tables.
+            OpId checkpoint = null;
+            if (colocated) {
+              checkpoint = colocatedTabletStreamingCheckpoint.get(tabletId);
+            } else if (resp.getSnapshotKey() != null) {
+              checkpoint = new OpId(resp.getTerm(), resp.getIndex(), "".getBytes(), 0, resp.getSnapshotTime());
+            }
+            if (checkpoint != null && !tabletsWithSnapshotTables.contains(tabletId)
+                && tabletsKeptActive.add(tabletId)) {
+              keepStreamActive(tableId, tabletId, checkpoint);
+            }
           } else {
             makeStreamActive(tableId, tabletId, true);
             if (colocated) {
