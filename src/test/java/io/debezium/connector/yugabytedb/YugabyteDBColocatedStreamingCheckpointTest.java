@@ -70,4 +70,16 @@ public class YugabyteDBColocatedStreamingCheckpointTest {
         // Hybrid times compare unsigned.
         assertTrue(isStreamingCheckpointPastSnapshot(checkpoint(2, 17, Long.MIN_VALUE), 2, 16, 100L));
     }
+
+    @Test
+    public void verifyStreamingRowIsPastOwnRowsOnlyOncePolled() {
+        // As the stream created them: the same safe time, the streaming op id possibly further on. The tablet
+        // may not have been polled, so its checkpoint is set again.
+        assertFalse(isStreamingCheckpointPastSnapshot(checkpoint(1, 5, 100L), 1, 5, 100L));
+        assertFalse(isStreamingCheckpointPastSnapshot(checkpoint(1, 7, 100L), 1, 5, 100L));
+        // Streamed since: past an untouched own row, and past one that marking the snapshot done left
+        // without a safe time.
+        assertTrue(isStreamingCheckpointPastSnapshot(checkpoint(1, 12, 150L), 1, 5, 100L));
+        assertTrue(isStreamingCheckpointPastSnapshot(checkpoint(1, 12, 150L), 1, 5, 0));
+    }
 }

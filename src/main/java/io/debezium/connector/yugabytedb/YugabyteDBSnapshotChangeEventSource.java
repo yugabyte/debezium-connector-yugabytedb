@@ -599,13 +599,17 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
       Set<String> snapshotCompletedTablets = new HashSet<>();
       Set<String> snapshotCompletedPreviously = new HashSet<>();
 
-      Set<String> tabletsWithSnapshotTables = new HashSet<>();
+      // Tablets known to have been polled since the stream was created: those with a table in the snapshot list,
+      // which a snapshot polls, and colocated tablets whose streaming row is past a table's own row.
+      Set<String> tabletsPolled = new HashSet<>();
       for (Pair<String, String> entry : tableToTabletIds) {
         if (filteredTableIdToUuid.containsValue(entry.getKey())) {
-          tabletsWithSnapshotTables.add(entry.getValue());
+          tabletsPolled.add(entry.getValue());
         }
       }
-      Set<String> tabletsKeptActive = new HashSet<>();
+      // Tablets that may not have been polled since the stream was created, with a table of each and the row's
+      // checkpoint.
+      Map<String, Pair<String, OpId>> tabletsToKeepActive = new LinkedHashMap<>();
 
       for (Pair<String, String> entry : tableToTabletIds) {
         // We can use tableIdToTable.get(entry.getKey()).isColocated() to get actual status.
@@ -656,19 +660,26 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
                         : resp.getTerm() > 0 && resp.getIndex() > 0) {
             LOGGER.info("Not bootstrapping table {} tablet {}, the tablet's cdc_state row is already set",
                         tableId, tabletId);
-            // Only a row nothing has polled since the stream was created is at risk, and on a consistent
-            // snapshot stream such a row still has the snapshot key the stream gave it. A colocated tablet's
-            // streaming row does not show its key here, so it is refreshed unless the snapshot list has one of
-            // its tables.
-            OpId checkpoint = null;
-            if (colocated) {
-              checkpoint = colocatedTabletStreamingCheckpoint.get(tabletId);
-            } else if (resp.getSnapshotKey() != null) {
-              checkpoint = new OpId(resp.getTerm(), resp.getIndex(), "".getBytes(), 0, resp.getSnapshotTime());
-            }
-            if (checkpoint != null && !tabletsWithSnapshotTables.contains(tabletId)
-                && tabletsKeptActive.add(tabletId)) {
-              keepStreamActive(tableId, tabletId, checkpoint);
+            // Only a row nothing has polled since the stream was created is at risk. On a consistent snapshot
+            // stream such a row still has the empty snapshot key and the safe time the stream gave every row of
+            // the tablet. Setting the checkpoint again writes that key, and a row with a key holds the tablet's
+            // history until streaming clears it, so rows known to have been polled are left alone. A colocated
+            // tablet's streaming row does not show its key here. It has been polled if it is past a table's own
+            // row, as the calls that move a table's own row also poll the tablet.
+            if (!tabletsPolled.contains(tabletId)) {
+              OpId streamingCheckpoint = colocatedTabletStreamingCheckpoint.get(tabletId);
+              if (!colocated && resp.getSnapshotKey() != null && resp.getSnapshotKey().length == 0) {
+                tabletsToKeepActive.putIfAbsent(tabletId, Pair.of(tableId, new OpId(resp.getTerm(), resp.getIndex(),
+                    "".getBytes(), 0, resp.getSnapshotTime())));
+              } else if (colocated && streamingCheckpoint != null) {
+                if (resp.getTerm() > 0 && resp.getIndex() > 0
+                    && isStreamingCheckpointPastSnapshot(streamingCheckpoint, resp.getTerm(), resp.getIndex(),
+                                                         resp.getSnapshotTime())) {
+                  tabletsPolled.add(tabletId);
+                } else {
+                  tabletsToKeepActive.putIfAbsent(tabletId, Pair.of(tableId, streamingCheckpoint));
+                }
+              }
             }
           } else {
             makeStreamActive(tableId, tabletId, true);
@@ -683,6 +694,13 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
         schemaNeeded.put(p.getId(), Boolean.TRUE);
         LOGGER.debug("Previous offset for table {} tablet {} is {}", p.getTableId(),
                      p.getTabletId(), previousOffset);
+      }
+
+      for (Map.Entry<String, Pair<String, OpId>> entry : tabletsToKeepActive.entrySet()) {
+        String tabletId = entry.getKey();
+        if (!tabletsPolled.contains(tabletId)) {
+          keepStreamActive(entry.getValue().getLeft(), tabletId, entry.getValue().getRight());
+        }
       }
 
       if (FAIL_AFTER_SETTING_INITIAL_CHECKPOINT) {
