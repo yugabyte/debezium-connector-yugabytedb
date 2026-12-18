@@ -98,9 +98,9 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
     // The streaming checkpoint (checkpoint and safe time of the streaming row) of each colocated tablet that
     // already had one when this run started. Streaming on the tablet resumes from there.
     private final Map<String, OpId> colocatedTabletStreamingCheckpoint = new HashMap<>();
-    // YBPartitions, by id, whose snapshot is taken fresh on a tablet in colocatedTabletStreamingCheckpoint.
-    // They are marked done together at the end of the phase, after the streaming row is read again.
-    private final Map<String, YBPartition> freshSnapshotsOnStreamingTablets = new LinkedHashMap<>();
+    // YBPartitions, by id, whose snapshot is taken on a tablet in colocatedTabletStreamingCheckpoint. They are
+    // marked done together at the end of the phase, after the streaming row is read again.
+    private final Map<String, YBPartition> snapshotsOnStreamingTablets = new LinkedHashMap<>();
     private final long heartbeatIntervalMs;
     private Map<String, Long> lastGetChangesTime;
     private final String LAST_SNAPSHOT_RECORD_KEY = "LAST_SNAPSHOT_RECORD";
@@ -438,7 +438,7 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
       return opIdPast && Long.compareUnsigned(tabletCheckpoint.getTime(), snapshotTime) > 0;
     }
 
-    /** The streaming checkpoint of a colocated tablet moved past a fresh snapshot of one of its tables. */
+    /** The streaming checkpoint of a colocated tablet moved past a snapshot of one of its tables. */
     static class StreamingCheckpointMovedException extends DebeziumException {
       StreamingCheckpointMovedException(String message) {
         super(message);
@@ -446,25 +446,25 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
     }
 
     private void completeSnapshot(YBPartition partition, YugabyteDBOffsetContext offsetContext) throws Exception {
-      // Fresh snapshots on streaming tablets are marked done later, by markFreshSnapshotsDone.
-      if (!freshSnapshotsOnStreamingTablets.containsKey(partition.getId())) {
+      // Snapshots on streaming tablets are marked done later, by markSnapshotsOnStreamingTabletsDone.
+      if (!snapshotsOnStreamingTablets.containsKey(partition.getId())) {
         markSnapshotDoneOnServer(partition, offsetContext);
       }
     }
 
     /**
-     * A fresh snapshot on a tablet that is already streaming is complete only if streaming resumes at or
+     * A snapshot on a tablet that is already streaming is complete only if streaming resumes at or
      * before the snapshot's read point. Nothing in this task moves the streaming row during the snapshot
      * phase, but another client streaming the same stream can, such as an earlier instance of this task
      * that is still running. So these snapshots are marked done together, after reading the streaming
      * checkpoint again. Left unmarked, they are taken again on the next start.
      */
-    private void markFreshSnapshotsDone(YugabyteDBOffsetContext offsetContext) throws Exception {
-      if (freshSnapshotsOnStreamingTablets.isEmpty()) {
+    private void markSnapshotsOnStreamingTabletsDone(YugabyteDBOffsetContext offsetContext) throws Exception {
+      if (snapshotsOnStreamingTablets.isEmpty()) {
         return;
       }
       Map<String, OpId> streamingCheckpoints = new HashMap<>();
-      for (YBPartition partition : freshSnapshotsOnStreamingTablets.values()) {
+      for (YBPartition partition : snapshotsOnStreamingTablets.values()) {
         String tabletId = partition.getTabletId();
         YBTable table = tableIdToTable.get(partition.getTableId());
         if (!streamingCheckpoints.containsKey(tabletId)) {
@@ -495,12 +495,12 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
               snapshotRow.getIndex(), Long.toUnsignedString(snapshotRow.getSnapshotTime())));
         }
       }
-      LOGGER.info("Marking the fresh snapshots of {} done after reading the streaming checkpoints again",
-                  freshSnapshotsOnStreamingTablets.keySet());
-      for (YBPartition partition : freshSnapshotsOnStreamingTablets.values()) {
+      LOGGER.info("Marking the snapshots of {} done after reading the streaming checkpoints again",
+                  snapshotsOnStreamingTablets.keySet());
+      for (YBPartition partition : snapshotsOnStreamingTablets.values()) {
         markSnapshotDoneOnServer(partition, offsetContext);
       }
-      freshSnapshotsOnStreamingTablets.clear();
+      snapshotsOnStreamingTablets.clear();
     }
 
     /**
@@ -563,7 +563,7 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
       LOGGER.info("Starting the snapshot process now");
       colocatedTabletsWithCheckpoint.clear();
       colocatedTabletStreamingCheckpoint.clear();
-      freshSnapshotsOnStreamingTablets.clear();
+      snapshotsOnStreamingTablets.clear();
 
       // Get the list of tablets
       List<Pair<String, String>> tableToTabletIds = new ArrayList<>();
@@ -640,9 +640,7 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
                             resp.getTerm(), resp.getIndex(), Long.toUnsignedString(resp.getSnapshotTime()));
                 startLsn = YugabyteDBOffsetContext.snapshotStartLsn();
               }
-              if (startLsn.equals(YugabyteDBOffsetContext.snapshotStartLsn())) {
-                freshSnapshotsOnStreamingTablets.put(p.getId(), p);
-              }
+              snapshotsOnStreamingTablets.put(p.getId(), p);
             }
             // Add only those tablets for which we are planning to take a snapshot.
             shouldWaitForCallback.add(p.getId());
@@ -739,7 +737,7 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
 
                  // Check if snapshot is completed here, if it is, then break out of the loop
                 if (snapshotCompletedTablets.size() == tableToTabletForSnapshot.size()) {
-                    markFreshSnapshotsDone(previousOffset);
+                    markSnapshotsOnStreamingTabletsDone(previousOffset);
                     LOGGER.info("Snapshot completed for all the tablets");
                     this.snapshotComplete = true;
                     // Emit one heartbeat per tablet at snapshot completion so each tablet's checkpoint is
