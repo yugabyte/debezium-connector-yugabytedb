@@ -341,7 +341,6 @@ public class YBClientUtils {
     return new YBClient(asyncClient);
   }
 
-  // On a colocated tablet the first pair is the streaming row: cdc_state sorts it before the tables' rows.
   public static OpId getOpIdFromGetTabletListResponse(GetTabletListToPollForCDCResponse resp, String tabletId) {
     List<TabletCheckpointPair> tabletCheckpointPairs = resp.getTabletCheckpointPairList();
     for (TabletCheckpointPair p : tabletCheckpointPairs) {
