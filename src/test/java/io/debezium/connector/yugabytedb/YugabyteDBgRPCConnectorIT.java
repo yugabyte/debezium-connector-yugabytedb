@@ -244,9 +244,7 @@ public class YugabyteDBgRPCConnectorIT extends YugabyteDBContainerTestBase {
     @ParameterizedTest
     @MethodSource("io.debezium.connector.yugabytedb.TestHelper#streamTypeProviderForSnapshot")
     public void shouldDeliverRowsWrittenWhileDownToATableOutsideTheSnapshotList(boolean consistentSnapshot, boolean useSnapshot) throws Exception {
-        // test_1 (not colocated) is outside snapshot.include.collection.list. A start used to bootstrap its tablet
-        // again, which moves its checkpoint to the latest op, so a row written while the connector was down was
-        // never sent.
+        // test_1 (not colocated) is outside the snapshot list. A restart must not skip the row written while down.
         TestHelper.dropAllSchemas();
         TestHelper.executeDDL("yugabyte_create_tables.ddl");
         createTablesInColocatedDB(false);

@@ -341,9 +341,7 @@ public class YBClientUtils {
     return new YBClient(asyncClient);
   }
 
-  // The response has one pair per cdc_state row of the tablet. On a colocated tablet the first one is the
-  // tablet's streaming row (tablet_id, stream_id): cdc_state sorts it before the tables' snapshot rows
-  // (tablet_id, stream_id_table_id), and the server keeps that order. No field in the pair marks it.
+  // On a colocated tablet the first pair is the streaming row: cdc_state sorts it before the tables' rows.
   public static OpId getOpIdFromGetTabletListResponse(GetTabletListToPollForCDCResponse resp, String tabletId) {
     List<TabletCheckpointPair> tabletCheckpointPairs = resp.getTabletCheckpointPairList();
     for (TabletCheckpointPair p : tabletCheckpointPairs) {
