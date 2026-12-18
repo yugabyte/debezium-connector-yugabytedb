@@ -241,6 +241,59 @@ public class YugabyteDBgRPCConnectorIT extends YugabyteDBContainerTestBase {
             });
     }
 
+    @ParameterizedTest
+    @MethodSource("io.debezium.connector.yugabytedb.TestHelper#streamTypeProviderForSnapshot")
+    public void shouldDeliverRowsWrittenWhileDownToATableOutsideTheSnapshotList(boolean consistentSnapshot, boolean useSnapshot) throws Exception {
+        // test_1 (not colocated) is outside snapshot.include.collection.list. A start used to bootstrap its tablet
+        // again, which moves its checkpoint to the latest op, so a row written while the connector was down was
+        // never sent.
+        TestHelper.dropAllSchemas();
+        TestHelper.executeDDL("yugabyte_create_tables.ddl");
+        createTablesInColocatedDB(false);
+        TestHelper.executeInDatabase("INSERT INTO test_2 VALUES ('a');", DEFAULT_COLOCATED_DB_NAME);
+
+        String dbStreamId = TestHelper.getNewDbStreamId(DEFAULT_COLOCATED_DB_NAME, "test_1", consistentSnapshot, useSnapshot);
+        Configuration.Builder configBuilder = TestHelper.getConfigBuilder(DEFAULT_COLOCATED_DB_NAME, "public.test_1,public.test_2", dbStreamId)
+            .with(YugabyteDBConnectorConfig.SNAPSHOT_MODE, YugabyteDBConnectorConfig.SnapshotMode.INITIAL.getValue())
+            .with(YugabyteDBConnectorConfig.SNAPSHOT_MODE_TABLES, "public.test_2");
+
+        startEngine(configBuilder);
+        awaitUntilConnectorIsReady();
+        TestHelper.executeInDatabase("INSERT INTO test_1 VALUES (1);", DEFAULT_COLOCATED_DB_NAME);
+        Set<Integer> ids = new HashSet<>();
+        Awaitility.await()
+            .atMost(Duration.ofSeconds(120))
+            .until(() -> {
+                consumeAvailableRecords(record -> {
+                    if (record.topic().endsWith(".test_1")) {
+                        ids.add(idOf(record));
+                    }
+                });
+                return ids.contains(1);
+            });
+        // Time to commit what was delivered and hand the checkpoint to the service.
+        TestHelper.waitFor(Duration.ofSeconds(10));
+        stopConnector();
+        consumeAvailableRecords(record -> {});
+
+        TestHelper.executeInDatabase("INSERT INTO test_1 VALUES (2);", DEFAULT_COLOCATED_DB_NAME);
+        startEngine(configBuilder);
+        awaitUntilConnectorIsReady();
+        TestHelper.executeInDatabase("INSERT INTO test_1 VALUES (3);", DEFAULT_COLOCATED_DB_NAME);
+        Set<Integer> idsAfterRestart = new HashSet<>();
+        Awaitility.await()
+            .atMost(Duration.ofSeconds(120))
+            .untilAsserted(() -> {
+                consumeAvailableRecords(record -> {
+                    if (record.topic().endsWith(".test_1")) {
+                        idsAfterRestart.add(idOf(record));
+                    }
+                });
+                assertTrue(idsAfterRestart.contains(2) && idsAfterRestart.contains(3),
+                    "test_1 rows after the restart: " + describeDelivery(idsAfterRestart, 1, 3));
+            });
+    }
+
     private static void insertRows(int from, int to, String nameExpression) {
         TestHelper.execute(String.format(
             "INSERT INTO t_split SELECT i, %s FROM generate_series(%d, %d) i;", nameExpression, from, to));
