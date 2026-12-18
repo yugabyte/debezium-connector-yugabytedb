@@ -197,9 +197,14 @@ public class YugabyteDBStreamingChangeEventSource implements
             short retryCountForGetCheckpoint = 0;
             while (retryCountForGetCheckpoint <= connectorConfig.maxConnectorRetries() && shouldRetry) {
                 try {
-                    GetCheckpointResponse resp = syncClient.getCheckpoint(tableIdToTable.get(entry.getKey()), connectorConfig.streamId(), entry.getValue());
+                    YBTable table = tableIdToTable.get(entry.getKey());
+                    GetCheckpointResponse resp = syncClient.getCheckpoint(table, connectorConfig.streamId(), entry.getValue());
                     if (resp.getTerm() == -1 && resp.getIndex() == -1) {
-                        LOGGER.info("Bootstrap required for table {} tablet {} as it has checkpoint -1.-1", entry.getKey(), entry.getValue());
+                        if (isColocatedTabletStreaming(syncClient, table, entry.getKey(), entry.getValue())) {
+                            tabletsWithoutBootstrap.add(entry.getValue() /* tabletId */ );
+                        } else {
+                            LOGGER.info("Bootstrap required for table {} tablet {} as it has checkpoint -1.-1", entry.getKey(), entry.getValue());
+                        }
                     } else {
                         LOGGER.info("No bootstrap needed for tablet {} with checkpoint {}.{}", entry.getValue(), resp.getTerm(), resp.getIndex());
                         tabletsWithoutBootstrap.add(entry.getValue() /* tabletId */ );
@@ -279,6 +284,26 @@ public class YugabyteDBStreamingChangeEventSource implements
                 }
             }
         }
+    }
+
+    /**
+     * A colocated table that was never snapshotted has no cdc_state row of its own, so its checkpoint
+     * reads as -1.-1 even when the tablet is already streaming. Bootstrapping it would move the tablet's
+     * streaming row, which all of its tables stream from, past what was written while the connector was down.
+     */
+    private boolean isColocatedTabletStreaming(YBClient syncClient, YBTable table, String tableId,
+                                               String tabletId) throws Exception {
+        if (!table.isColocated()) {
+            return false;
+        }
+        OpId tabletCheckpoint = YBClientUtils.getOpIdFromGetTabletListResponse(
+                YBClientUtils.getTabletListToPollForCDCWithRetry(syncClient, table, tableId, connectorConfig), tabletId);
+        if (tabletCheckpoint == null || tabletCheckpoint.getTerm() <= 0 || tabletCheckpoint.getIndex() <= 0) {
+            return false;
+        }
+        LOGGER.info("No bootstrap needed for table {} tablet {}, the tablet is already streaming from checkpoint {}.{}",
+                tableId, tabletId, tabletCheckpoint.getTerm(), tabletCheckpoint.getIndex());
+        return true;
     }
 
     protected void markNoSnapshotNeeded(YBClient syncClient, YBTable ybTable, String tabletId) throws Exception {

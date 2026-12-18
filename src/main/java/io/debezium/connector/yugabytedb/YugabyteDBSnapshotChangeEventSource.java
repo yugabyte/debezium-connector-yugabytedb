@@ -87,6 +87,13 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
 
     // Per-tablet last heartbeat emit time (ms), to pace heartbeats through a long snapshot.
     private final Map<String, Long> tabletToLastSnapshotHeartbeatMs = new HashMap<>();
+    // SetCDCCheckpoint has no table id, so on a colocated tablet it moves the streaming row all tables use.
+    // These tablets had a position at the start of the run, or got one in it, so they are not moved again.
+    private final Set<String> colocatedTabletsWithCheckpoint = new HashSet<>();
+    // Streaming row checkpoint of each colocated tablet that had one when the run started.
+    private final Map<String, OpId> colocatedTabletStreamingCheckpoint = new HashMap<>();
+    // Snapshots on those tablets, marked done only after the streaming row is read again.
+    private final Map<String, YBPartition> snapshotsOnStreamingTablets = new LinkedHashMap<>();
     private final long heartbeatIntervalMs;
     private Map<String, Long> lastGetChangesTime;
     private final String LAST_SNAPSHOT_RECORD_KEY = "LAST_SNAPSHOT_RECORD";
@@ -267,6 +274,28 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
      * @throws Exception when the SetCheckpoint RPC fails on the service
      */
     protected void makeStreamActive(String tableId, String tabletId, boolean bootstrap) throws Exception {
+      long term = bootstrap ? -1 : 0;
+      long index = bootstrap ? -1 : 0;
+      LOGGER.info("Setting checkpoint on tablet {} with {}.{}, will be taking snapshot now", tabletId, term, index);
+      setCheckpointWithRetry(tableId, tabletId, term, index, bootstrap, null);
+    }
+
+    /**
+     * On a consistent snapshot stream the server stops retaining a tablet, and removes its tables from the
+     * stream, once nothing has polled it within cdcsdk_tablet_not_of_interest_timeout_secs (4 h) of the
+     * stream's creation. A tablet this task streams but does not snapshot is first polled when the snapshot
+     * phase ends, so its checkpoint is set again, unchanged, which updates its active time.
+     */
+    private void keepStreamActive(String tableId, String tabletId, OpId checkpoint) throws Exception {
+      LOGGER.info("Setting checkpoint {}.{} (safe time {}) on tablet {} again, unchanged, it is not polled until"
+                  + " the snapshot phase ends", checkpoint.getTerm(), checkpoint.getIndex(),
+                  Long.toUnsignedString(checkpoint.getTime()), tabletId);
+      setCheckpointWithRetry(tableId, tabletId, checkpoint.getTerm(), checkpoint.getIndex(), false,
+                             checkpoint.getTime());
+    }
+
+    private void setCheckpointWithRetry(String tableId, String tabletId, long term, long index, boolean bootstrap,
+                                        Long safeTime) throws Exception {
       short retryCount = 0;
 
       // The SetCDCCheckPoint RPC, relies on a cache to obtain a list of all the tservers.
@@ -277,17 +306,14 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
 
       while (retryCount <= totalRetries) {
         try {
-          long term = 0;
-          long index = 0;
-          if (bootstrap) {
-            term = -1;
-            index = -1;
+          if (safeTime == null) {
+            YBClientUtils.setCheckpoint(this.syncClient, this.connectorConfig.streamId(), tableId, tabletId, term,
+              index, true /*initialCheckpoint */, bootstrap);
+          } else {
+            // Without a safe time the server sets the row's safe time to now.
+            YBClientUtils.setCheckpoint(this.syncClient, this.connectorConfig.streamId(), tableId, tabletId, term,
+              index, true /*initialCheckpoint */, bootstrap, safeTime);
           }
-          
-          LOGGER.info("Setting checkpoint on tablet {} with {}.{},"
-            + " will be taking snapshot now", tabletId, term, index);
-          YBClientUtils.setCheckpoint(this.syncClient, this.connectorConfig.streamId(), tableId, tabletId, term, index,
-            true /*initialCheckpoint */, bootstrap);
 
           // Reaching this point would mean that the process went through without failure
           return;
@@ -341,7 +367,15 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
           // A call to set the checkpoint is required first otherwise we will get an error 
           // from the server side saying:
           // INTERNAL_ERROR[code 21]: Stream ID {} is expired for Tablet ID {}
-          makeStreamActive(partition.getTableId(), partition.getTabletId(), false);
+          if (colocatedTabletsWithCheckpoint.contains(partition.getTabletId())) {
+            LOGGER.info("Not setting the initial checkpoint for table {}, the streaming row of colocated tablet {}"
+                        + " already has a checkpoint", partition.getTableId(), partition.getTabletId());
+          } else {
+            makeStreamActive(partition.getTableId(), partition.getTabletId(), false);
+            if (tableIdToTable.get(partition.getTableId()).isColocated()) {
+              colocatedTabletsWithCheckpoint.add(partition.getTabletId());
+            }
+          }
         }
 
         return true;
@@ -365,6 +399,100 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
         // for the first time.
         return YugabyteDBOffsetContext.snapshotStartLsn();
       }
+    }
+
+    /**
+     * Whether a table's snapshot in progress on a colocated tablet is taken again, fresh, instead of
+     * resumed: the tablet's streaming checkpoint has moved past it.
+     */
+    static boolean isSnapshotBehindStreamingCheckpoint(byte[] snapshotKey, long snapshotTerm, long snapshotIndex,
+                                                      long snapshotTime, OpId tabletCheckpoint) {
+      if (snapshotKey == null || tabletCheckpoint == null || tabletCheckpoint.getTerm() <= 0
+          || tabletCheckpoint.getIndex() <= 0) {
+        return false;
+      }
+      return isStreamingCheckpointPastSnapshot(tabletCheckpoint, snapshotTerm, snapshotIndex, snapshotTime);
+    }
+
+    /**
+     * Whether streaming from the tablet's streaming checkpoint can skip changes that a snapshot read at
+     * {@code snapshotTerm.snapshotIndex} and {@code snapshotTime} does not hold. Both are cuts of the
+     * tablet's history, so that takes the checkpoint being ahead in op id and in time. Ahead in one alone
+     * is common on an idle tablet, where the streaming row's safe time moves on and the snapshot reads at
+     * the last write's time, and leaves nothing in between. A row without a safe time is compared by op id.
+     */
+    static boolean isStreamingCheckpointPastSnapshot(OpId tabletCheckpoint, long snapshotTerm, long snapshotIndex,
+                                                     long snapshotTime) {
+      boolean opIdPast = tabletCheckpoint.getTerm() != snapshotTerm ? tabletCheckpoint.getTerm() > snapshotTerm
+                                                                     : tabletCheckpoint.getIndex() > snapshotIndex;
+      if (Long.compareUnsigned(tabletCheckpoint.getTime(), 1) <= 0) {
+        return opIdPast;
+      }
+      return opIdPast && Long.compareUnsigned(tabletCheckpoint.getTime(), snapshotTime) > 0;
+    }
+
+    static class StreamingCheckpointMovedException extends DebeziumException {
+      StreamingCheckpointMovedException(String message) {
+        super(message);
+      }
+    }
+
+    private void completeSnapshot(YBPartition partition, YugabyteDBOffsetContext offsetContext) throws Exception {
+      // Snapshots on streaming tablets are marked done later, by markSnapshotsOnStreamingTabletsDone.
+      if (!snapshotsOnStreamingTablets.containsKey(partition.getId())) {
+        markSnapshotDoneOnServer(partition, offsetContext);
+      }
+    }
+
+    /**
+     * A snapshot on a tablet that is already streaming is complete only if streaming resumes at or
+     * before the snapshot's read point. Nothing in this task moves the streaming row during the snapshot
+     * phase, but another client streaming the same stream can, such as an earlier instance of this task
+     * that is still running. So these snapshots are marked done together, after reading the streaming
+     * checkpoint again. Left unmarked, they are taken again on the next start.
+     */
+    private void markSnapshotsOnStreamingTabletsDone(YugabyteDBOffsetContext offsetContext) throws Exception {
+      if (snapshotsOnStreamingTablets.isEmpty()) {
+        return;
+      }
+      Map<String, OpId> streamingCheckpoints = new HashMap<>();
+      for (YBPartition partition : snapshotsOnStreamingTablets.values()) {
+        String tabletId = partition.getTabletId();
+        YBTable table = tableIdToTable.get(partition.getTableId());
+        if (!streamingCheckpoints.containsKey(tabletId)) {
+          streamingCheckpoints.put(tabletId, YBClientUtils.getOpIdFromGetTabletListResponse(
+              YBClientUtils.getTabletListToPollForCDCWithRetry(syncClient, table, partition.getTableId(),
+                                                               connectorConfig), tabletId));
+        }
+        OpId streamingCheckpoint = streamingCheckpoints.get(tabletId);
+        // Not marked done yet, so the row still has the snapshot's op id and read time.
+        GetCheckpointResponse snapshotRow =
+            YBClientUtils.getCheckpointWithRetry(connectorConfig, syncClient, table, tabletId);
+        if (streamingCheckpoint == null || snapshotRow.getSnapshotKey() == null) {
+          LOGGER.warn("Cannot compare the streaming checkpoint {} of colocated tablet {} with the snapshot of table {}"
+                      + " (snapshot row {}.{}, key present: {})", streamingCheckpoint, tabletId,
+                      partition.getTableId(), snapshotRow.getTerm(), snapshotRow.getIndex(),
+                      snapshotRow.getSnapshotKey() != null);
+          continue;
+        }
+        if (isStreamingCheckpointPastSnapshot(streamingCheckpoint, snapshotRow.getTerm(), snapshotRow.getIndex(),
+                                              snapshotRow.getSnapshotTime())) {
+          throw new StreamingCheckpointMovedException(String.format(
+              "The streaming checkpoint of colocated tablet %s is at %d.%d (safe time %s), past the snapshot of"
+                  + " table %s read at %d.%d (time %s). Another client streaming this stream moved it, such as"
+                  + " an earlier task that is still running. The snapshot is not marked complete: restart the"
+                  + " connector to take it again.",
+              tabletId, streamingCheckpoint.getTerm(), streamingCheckpoint.getIndex(),
+              Long.toUnsignedString(streamingCheckpoint.getTime()), partition.getTableId(), snapshotRow.getTerm(),
+              snapshotRow.getIndex(), Long.toUnsignedString(snapshotRow.getSnapshotTime())));
+        }
+      }
+      LOGGER.info("Marking the snapshots of {} done after reading the streaming checkpoints again",
+                  snapshotsOnStreamingTablets.keySet());
+      for (YBPartition partition : snapshotsOnStreamingTablets.values()) {
+        markSnapshotDoneOnServer(partition, offsetContext);
+      }
+      snapshotsOnStreamingTablets.clear();
     }
 
     /**
@@ -425,7 +553,10 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
                                                                 SnapshottingTask snapshottingTask)
             throws Exception {
       LOGGER.info("Starting the snapshot process now");
-      
+      colocatedTabletsWithCheckpoint.clear();
+      colocatedTabletStreamingCheckpoint.clear();
+      snapshotsOnStreamingTablets.clear();
+
       // Get the list of tablets
       List<Pair<String, String>> tableToTabletIds = new ArrayList<>();
 
@@ -437,6 +568,20 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
         GetTabletListToPollForCDCResponse resp =
             YBClientUtils.getTabletListToPollForCDCWithRetry(syncClient, ybTable, tableUUID, connectorConfig);
         populateTabletPairList(tableUUID, resp, tableToTabletIds);
+
+        if (ybTable.isColocated() && resp.getTabletCheckpointPairListSize() > 0) {
+          String tabletId = resp.getTabletCheckpointPairList().get(0).getTabletLocations().getTabletId().toStringUtf8();
+          OpId tabletCheckpoint = YBClientUtils.getOpIdFromGetTabletListResponse(resp, tabletId);
+          // A row at 0.0 was only set by an earlier SetCDCCheckpoint and has no position to keep.
+          if (tabletCheckpoint.getTerm() > 0 && tabletCheckpoint.getIndex() > 0
+              && !colocatedTabletStreamingCheckpoint.containsKey(tabletId)) {
+            LOGGER.info("Colocated tablet {} is already streaming from checkpoint {}.{} (safe time {})", tabletId,
+                        tabletCheckpoint.getTerm(), tabletCheckpoint.getIndex(),
+                        Long.toUnsignedString(tabletCheckpoint.getTime()));
+            colocatedTabletStreamingCheckpoint.put(tabletId, tabletCheckpoint);
+            colocatedTabletsWithCheckpoint.add(tabletId);
+          }
+        }
       }
 
       Map<TableId, String> filteredTableIdToUuid = determineTablesForSnapshot(tableIdToTable);
@@ -445,6 +590,15 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
       Map<String, Boolean> schemaNeeded = new HashMap<>();
       Set<String> snapshotCompletedTablets = new HashSet<>();
       Set<String> snapshotCompletedPreviously = new HashSet<>();
+
+      // Tablets polled since the stream was created: the snapshot polls these, the loop adds colocated ones.
+      Set<String> tabletsPolled = new HashSet<>();
+      for (Pair<String, String> entry : tableToTabletIds) {
+        if (filteredTableIdToUuid.containsValue(entry.getKey())) {
+          tabletsPolled.add(entry.getValue());
+        }
+      }
+      Map<String, Pair<String, OpId>> tabletsToKeepActive = new LinkedHashMap<>();
 
       for (Pair<String, String> entry : tableToTabletIds) {
         // We can use tableIdToTable.get(entry.getKey()).isColocated() to get actual status.
@@ -464,6 +618,19 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
 
           if (isSnapshotRequired(resp, p, snapshotCompletedTablets, snapshotCompletedPreviously)) {
             startLsn = getSnapshotStartLsn(resp);
+            OpId tabletCheckpoint = colocatedTabletStreamingCheckpoint.get(tabletId);
+            if (tabletCheckpoint != null) {
+              if (isSnapshotBehindStreamingCheckpoint(resp.getSnapshotKey(), resp.getTerm(), resp.getIndex(),
+                                                      resp.getSnapshotTime(), tabletCheckpoint)) {
+                LOGGER.info("Taking the snapshot of table {} again from the start: the streaming checkpoint of"
+                            + " colocated tablet {} is at {}.{} (safe time {}), past the snapshot in progress at"
+                            + " {}.{} (time {})", tableId, tabletId, tabletCheckpoint.getTerm(),
+                            tabletCheckpoint.getIndex(), Long.toUnsignedString(tabletCheckpoint.getTime()),
+                            resp.getTerm(), resp.getIndex(), Long.toUnsignedString(resp.getSnapshotTime()));
+                startLsn = YugabyteDBOffsetContext.snapshotStartLsn();
+              }
+              snapshotsOnStreamingTablets.put(p.getId(), p);
+            }
             // Add only those tablets for which we are planning to take a snapshot.
             shouldWaitForCallback.add(p.getId());
           }
@@ -473,7 +640,35 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
           // for streaming.
           LOGGER.info("Skipping the table {} tablet {} since it is not a part of the"
                       + " snapshot.include.collection.list", entry.getKey(), entry.getValue());
-          makeStreamActive(tableId, tabletId, true);
+          // Bootstrapping moves the row to the latest op and would skip what was written while down.
+          boolean colocated = tableIdToTable.get(tableId).isColocated();
+          if (colocated ? colocatedTabletsWithCheckpoint.contains(tabletId)
+                        : resp.getTerm() > 0 && resp.getIndex() > 0) {
+            LOGGER.info("Not bootstrapping table {} tablet {}, the tablet's cdc_state row is already set",
+                        tableId, tabletId);
+            // Only an unpolled tablet can be dropped, and setting it again writes the empty snapshot key, which
+            // holds history. A colocated tablet whose streaming row is past a table's own row has been polled.
+            if (!tabletsPolled.contains(tabletId)) {
+              OpId streamingCheckpoint = colocatedTabletStreamingCheckpoint.get(tabletId);
+              if (!colocated && resp.getSnapshotKey() != null && resp.getSnapshotKey().length == 0) {
+                tabletsToKeepActive.putIfAbsent(tabletId, Pair.of(tableId, new OpId(resp.getTerm(), resp.getIndex(),
+                    "".getBytes(), 0, resp.getSnapshotTime())));
+              } else if (colocated && streamingCheckpoint != null) {
+                if (resp.getTerm() > 0 && resp.getIndex() > 0
+                    && isStreamingCheckpointPastSnapshot(streamingCheckpoint, resp.getTerm(), resp.getIndex(),
+                                                         resp.getSnapshotTime())) {
+                  tabletsPolled.add(tabletId);
+                } else {
+                  tabletsToKeepActive.putIfAbsent(tabletId, Pair.of(tableId, streamingCheckpoint));
+                }
+              }
+            }
+          } else {
+            makeStreamActive(tableId, tabletId, true);
+            if (colocated) {
+              colocatedTabletsWithCheckpoint.add(tabletId);
+            }
+          }
         }
 
         previousOffset.initSourceInfo(p, this.connectorConfig, startLsn);
@@ -481,6 +676,13 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
         schemaNeeded.put(p.getId(), Boolean.TRUE);
         LOGGER.debug("Previous offset for table {} tablet {} is {}", p.getTableId(),
                      p.getTabletId(), previousOffset);
+      }
+
+      for (Map.Entry<String, Pair<String, OpId>> entry : tabletsToKeepActive.entrySet()) {
+        String tabletId = entry.getKey();
+        if (!tabletsPolled.contains(tabletId)) {
+          keepStreamActive(entry.getValue().getLeft(), tabletId, entry.getValue().getRight());
+        }
       }
 
       if (FAIL_AFTER_SETTING_INITIAL_CHECKPOINT) {
@@ -519,6 +721,7 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
 
                  // Check if snapshot is completed here, if it is, then break out of the loop
                 if (snapshotCompletedTablets.size() == tableToTabletForSnapshot.size()) {
+                    markSnapshotsOnStreamingTabletsDone(previousOffset);
                     LOGGER.info("Snapshot completed for all the tablets");
                     this.snapshotComplete = true;
                     // Emit one heartbeat per tablet at snapshot completion so each tablet's checkpoint is
@@ -562,7 +765,7 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
                   if (checkpoint != null && isLastSnapshotRecordOfLastBatch(OpId.from(checkpoint))) {
                     LOGGER.debug("Already received the last record's modified checkpoint in kafka's callback. " +
                             "Discontinuing polling on tablet {}", part.getId());
-                    markSnapshotDoneOnServer(part, previousOffset);
+                    completeSnapshot(part, previousOffset);
                     LOGGER.info("Adding {} to the list of snapshot completed tablets", part.getId());
                     snapshotCompletedTablets.add(part.getId());
                     tabletsWaitingForCallback.removeIf(t -> t.equals(part.getId()));
@@ -743,7 +946,7 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
                   CdcSdkCheckpoint explicitCheckpoint = tabletToExplicitCheckpoint.get(part.getId());
                   if (explicitCheckpoint != null && isSnapshotCompleteMarker(OpId.from(explicitCheckpoint))) {
                     // This will mark the snapshot completed for the tablet
-                    markSnapshotDoneOnServer(part, previousOffset);
+                    completeSnapshot(part, previousOffset);
                     snapshotCompletedTablets.add(part.getId());
                     // Remove the tablet from the set.
                     tabletsWaitingForCallback.removeIf(t -> t.equals(part.getId()));
@@ -760,7 +963,7 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
                         tabletsWaitingForCallback.add(part.getId());
                       }
                     } else {
-                      markSnapshotDoneOnServer(part, previousOffset);
+                      completeSnapshot(part, previousOffset);
                       LOGGER.info("Adding {} to the list of snapshot completed tablets", part.getId());
                       snapshotCompletedTablets.add(part.getId());
                       // Ideally, a tablet shouldnt be present in tabletsWaitingForCallback set if the flow reaches
@@ -770,7 +973,7 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
                     }
                   }
                 } else if (!taskContext.shouldEnableExplicitCheckpointing() && isSnapshotCompleteMarker(finalOpId)) {
-                  markSnapshotDoneOnServer(part, previousOffset);
+                  completeSnapshot(part, previousOffset);
                   snapshotCompletedTablets.add(part.getId());
                   LOGGER.info("I: Snapshot completed for tablet {} belonging to table {} ({})",
                     part.getTabletId(), table.getName(), part.getTableId());
@@ -791,6 +994,9 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
             }
           }
         } catch (Exception e) {
+          if (e instanceof StreamingCheckpointMovedException) {
+            throw e;
+          }
           YugabyteDBCdcErrorClassifier.throwIfFailFast(e);
           ++retryCount;
 
@@ -853,7 +1059,7 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
 
       OpId opId = OpId.from(this.tabletToExplicitCheckpoint.get(partition.getId()));
       if (isLastSnapshotRecordOfLastBatch(opId)) {
-        markSnapshotDoneOnServer(partition, offsetContext);
+        completeSnapshot(partition, offsetContext);
         LOGGER.info("Adding tablet {} to snapshot completed list", partition.getId());
         snapshotCompletedTablets.add(partition.getId());
         tabletsWaitingForCallback.removeIf(t -> t.equals(partition.getId()));
