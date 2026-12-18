@@ -286,8 +286,11 @@ public class YugabyteDBStreamingChangeEventSource implements
         }
     }
 
-    // A never-snapshotted colocated table reads -1.-1 even when its tablet streams. Bootstrapping it would move
-    // the streaming row all tables use.
+    /**
+     * A colocated table that was never snapshotted has no cdc_state row of its own, so its checkpoint
+     * reads as -1.-1 even when the tablet is already streaming. Bootstrapping it would move the tablet's
+     * streaming row, which all of its tables stream from, past what was written while the connector was down.
+     */
     private boolean isColocatedTabletStreaming(YBClient syncClient, YBTable table, String tableId,
                                                String tabletId) throws Exception {
         if (!table.isColocated()) {

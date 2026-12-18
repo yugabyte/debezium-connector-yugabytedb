@@ -280,8 +280,12 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
       setCheckpointWithRetry(tableId, tabletId, term, index, bootstrap, null);
     }
 
-    // Refreshes the active time without moving the row, so the server does not drop a tablet left unpolled
-    // during the snapshot phase (cdcsdk_tablet_not_of_interest_timeout_secs).
+    /**
+     * On a consistent snapshot stream the server stops retaining a tablet, and removes its tables from the
+     * stream, once nothing has polled it within cdcsdk_tablet_not_of_interest_timeout_secs (4 h) of the
+     * stream's creation. A tablet this task streams but does not snapshot is first polled when the snapshot
+     * phase ends, so its checkpoint is set again, unchanged, which updates its active time.
+     */
     private void keepStreamActive(String tableId, String tabletId, OpId checkpoint) throws Exception {
       LOGGER.info("Setting checkpoint {}.{} (safe time {}) on tablet {} again, unchanged, it is not polled until"
                   + " the snapshot phase ends", checkpoint.getTerm(), checkpoint.getIndex(),
@@ -397,7 +401,10 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
       }
     }
 
-    /** Whether a colocated table's snapshot in progress is taken again because the streaming row passed it. */
+    /**
+     * Whether a table's snapshot in progress on a colocated tablet is taken again, fresh, instead of
+     * resumed: the tablet's streaming checkpoint has moved past it.
+     */
     static boolean isSnapshotBehindStreamingCheckpoint(byte[] snapshotKey, long snapshotTerm, long snapshotIndex,
                                                       long snapshotTime, OpId tabletCheckpoint) {
       if (snapshotKey == null || tabletCheckpoint == null || tabletCheckpoint.getTerm() <= 0
@@ -407,7 +414,13 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
       return isStreamingCheckpointPastSnapshot(tabletCheckpoint, snapshotTerm, snapshotIndex, snapshotTime);
     }
 
-    // Past means ahead in both op id and time. Ahead in one alone is normal on an idle tablet and skips nothing.
+    /**
+     * Whether streaming from the tablet's streaming checkpoint can skip changes that a snapshot read at
+     * {@code snapshotTerm.snapshotIndex} and {@code snapshotTime} does not hold. Both are cuts of the
+     * tablet's history, so that takes the checkpoint being ahead in op id and in time. Ahead in one alone
+     * is common on an idle tablet, where the streaming row's safe time moves on and the snapshot reads at
+     * the last write's time, and leaves nothing in between. A row without a safe time is compared by op id.
+     */
     static boolean isStreamingCheckpointPastSnapshot(OpId tabletCheckpoint, long snapshotTerm, long snapshotIndex,
                                                      long snapshotTime) {
       boolean opIdPast = tabletCheckpoint.getTerm() != snapshotTerm ? tabletCheckpoint.getTerm() > snapshotTerm
@@ -431,8 +444,13 @@ public class YugabyteDBSnapshotChangeEventSource extends AbstractSnapshotChangeE
       }
     }
 
-    // Another client on this stream can move the streaming row during the phase. A snapshot it passed is left
-    // unmarked, so the next start takes it again.
+    /**
+     * A snapshot on a tablet that is already streaming is complete only if streaming resumes at or
+     * before the snapshot's read point. Nothing in this task moves the streaming row during the snapshot
+     * phase, but another client streaming the same stream can, such as an earlier instance of this task
+     * that is still running. So these snapshots are marked done together, after reading the streaming
+     * checkpoint again. Left unmarked, they are taken again on the next start.
+     */
     private void markSnapshotsOnStreamingTabletsDone(YugabyteDBOffsetContext offsetContext) throws Exception {
       if (snapshotsOnStreamingTablets.isEmpty()) {
         return;
